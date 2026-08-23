@@ -1,47 +1,37 @@
-# Byte-compiled / optimized / DLL files
+# Output Artifacts & Runs
+data/outputs/*
+!data/outputs/.gitkeep
+data/runs/*
+!data/runs/.gitkeep
+
+# AI Models: commit OpenVINO + ONNX artifacts; ignore raw PyTorch weights
+models/*.pt
+
+# Uploaded & Sample Videos
+data/uploads/*
+!data/uploads/.gitkeep
+data/videos/*
+!data/videos/.gitkeep
+
+# Python
 __pycache__/
 *.py[cod]
 *$py.class
-
-# Virtual Environments
+*.so
+.Python
 venv/
 env/
-.venv/
-ENV/
+*.egg-info/
 
-# IDE / Editor Files
+# Environment Variables
+.env
+
+# IDE
 .vscode/
 .idea/
 *.swp
 *.swo
 
-# Temporary & Test Logs & Internal References
-*.log
-scratch/
-codebase.md
-.pytest_cache/
-
-# Model Checkpoints (Managed by setup_model.py)
-models/*.pt
-models/*.onnx
-models/*_openvino_model/
-!models/.gitkeep
-
-# Session Runs & Output Artifacts
-data/runs/*
-!data/runs/.gitkeep
-
-# Uploaded Files
-data/uploads/*
-!data/uploads/.gitkeep
-
-# Legacy Outputs
-data/outputs/*
-!data/outputs/.gitkeep
-
-# Test Video Files
-data/videos/*.mp4
-data/videos/*.avi
-data/videos/*.mov
-data/videos/*.mkv
-!data/videos/.gitkeep
+# OS
+.DS_Store
+Thumbs.db

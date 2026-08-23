@@ -284,6 +284,7 @@ def resolve_source(src):
                 "format": "best[height<=720]/best",
                 "quiet": True,
                 "no_warnings": True,
+                "extractor_args": {"youtube": {"player_client": ["android", "web"]}}
             }
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(src, download=False)

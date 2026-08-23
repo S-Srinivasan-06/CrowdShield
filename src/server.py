@@ -9,6 +9,9 @@ import json
 import mimetypes
 import os
 import time
+import base64
+import shutil
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -80,7 +83,7 @@ class UnifiedHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/")
 
-        if path == "" or path == "/index.html":
+        if path in ("", "/index.html", "/web", "/web/index.html"):
             index_path = WEB_DIR / "index.html"
             self._send_file(index_path)
             return
@@ -155,7 +158,10 @@ class UnifiedHandler(BaseHTTPRequestHandler):
             return
 
         # Static assets
-        static_file = WEB_DIR / path.lstrip("/")
+        rel_path = path.lstrip("/")
+        if rel_path.startswith("web/"):
+            rel_path = rel_path[4:]
+        static_file = WEB_DIR / rel_path
         if static_file.exists() and static_file.is_file():
             self._send_file(static_file)
             return
@@ -219,6 +225,26 @@ class UnifiedHandler(BaseHTTPRequestHandler):
             except Exception:
                 body_json = {}
 
+        # ── Client Video Frame Upload (In-Browser / Phone Stream) ──
+        if path == "/api/client_frame":
+            if content_len > 0:
+                frame_bytes = self.rfile.read(content_len)
+                if "application/json" in ctype:
+                    try:
+                        data = json.loads(frame_bytes.decode("utf-8"))
+                        b64 = data.get("image", "")
+                        if "," in b64:
+                            b64 = b64.split(",", 1)[1]
+                        frame_bytes = base64.b64decode(b64)
+                    except Exception:
+                        frame_bytes = None
+                if frame_bytes:
+                    accepted = GLOBAL_SESSION.push_client_frame(frame_bytes)
+                    self._send_json(200, {"status": "ok" if accepted else "dropped"})
+                    return
+            self._send_json(400, {"error": "Invalid frame payload"})
+            return
+
         if path == "/api/config":
             params = body_json.get("params", {})
             updated = GLOBAL_SESSION.update_config(params)
@@ -263,6 +289,21 @@ class UnifiedHandler(BaseHTTPRequestHandler):
         if path == "/api/session/stop":
             GLOBAL_SESSION.stop_session()
             self._send_json(200, {"status": "stopped"})
+            return
+
+        # ── Delete a specific run (dustbin button) ──
+        if path.startswith("/api/runs/") and path.endswith("/delete"):
+            parts = path.split("/")
+            run_id = parts[3] if len(parts) >= 4 else ""
+            if not run_id or ".." in run_id or "/" in run_id or "\\" in run_id:
+                self._send_json(400, {"error": "Invalid run ID"})
+                return
+            target_dir = RUNS_DIR / run_id
+            if target_dir.exists() and target_dir.is_dir():
+                shutil.rmtree(target_dir, ignore_errors=True)
+                self._send_json(200, {"status": "deleted", "run_id": run_id})
+            else:
+                self._send_json(404, {"error": "Run not found"})
             return
 
         self._send_json(404, {"error": "Endpoint not found"})
@@ -312,6 +353,51 @@ class UnifiedHandler(BaseHTTPRequestHandler):
             pass
 
 
+RUN_TTL_SEC = 15 * 60          # delete anything older than 15 minutes
+CLEANUP_SWEEP_SEC = 60         # check every 60 seconds
+
+def _cleanup_loop():
+    """Background janitor: removes old artifacts and clears stuck RAM sessions."""
+    while True:
+        time.sleep(CLEANUP_SWEEP_SEC)
+        try:
+            now = time.time()
+            
+            # ── 1. Clear stuck sessions from RAM (60s idle timeout) ──
+            if GLOBAL_SESSION.status in ("RUNNING", "PAUSED") and GLOBAL_SESSION.active_source_type == "client_stream":
+                last_active = getattr(GLOBAL_SESSION, "last_active_time", now)
+                if now - last_active > 60:
+                    print("[Cleanup] Client idle for 60s. Wiping stuck session from RAM...")
+                    GLOBAL_SESSION.stop_session()
+            
+            # ── 2. Clean old run directories from Disk ──
+            active_run = GLOBAL_SESSION.run_id
+            active_source = getattr(GLOBAL_SESSION, "source_desc", "") or ""
+            
+            if RUNS_DIR.exists():
+                for d in list(RUNS_DIR.iterdir()):
+                    if not d.is_dir() or not d.name.startswith("run_"):
+                        continue
+                    if d.name == active_run:
+                        continue
+                    if now - d.stat().st_mtime > RUN_TTL_SEC:
+                        shutil.rmtree(d, ignore_errors=True)
+                        print(f"[Cleanup] Auto-deleted old run: {d.name}")
+                        
+            # ── 3. Clean old uploaded videos from Disk ──
+            if UPLOAD_DIR.exists():
+                for f in list(UPLOAD_DIR.iterdir()):
+                    if not f.is_file():
+                        continue
+                    if str(f) in active_source:
+                        continue
+                    if now - f.stat().st_mtime > RUN_TTL_SEC:
+                        f.unlink(missing_ok=True)
+                        print(f"[Cleanup] Auto-deleted old upload: {f.name}")
+                        
+        except Exception as e:
+            print(f"[Cleanup] Error: {e}")
+
 def start_server(port: int = 8000, host: str = "0.0.0.0"):
     """Starts the multi-threaded HTTP server on the given port."""
     server = ThreadingHTTPServer((host, port), UnifiedHandler)
@@ -319,4 +405,5 @@ def start_server(port: int = 8000, host: str = "0.0.0.0"):
     print(f"  CrowdShield Unified Web Platform")
     print(f"  Live Dashboard: http://localhost:{port}")
     print(f"=======================================================\n")
+    threading.Thread(target=_cleanup_loop, daemon=True).start()
     return server
