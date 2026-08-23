@@ -82,9 +82,26 @@ class SessionManager:
         self._prev_stage = "NORMAL"
 
         # Worker threads & queues
+        self.active_source_type: str = "file"
+        self.client_frame_queue: queue.Queue = queue.Queue(maxsize=10)
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
+
+    def push_client_frame(self, frame_bytes: bytes) -> bool:
+        """Enqueue an incoming video frame (JPEG bytes) from a client browser/phone."""
+        if self.status != "RUNNING" or self.active_source_type != "client_stream":
+            return False
+        try:
+            if self.client_frame_queue.full():
+                try:
+                    self.client_frame_queue.get_nowait()
+                except queue.Empty:
+                    pass
+            self.client_frame_queue.put_nowait(frame_bytes)
+            return True
+        except Exception:
+            return False
 
     def load_model(self):
         if self.model is None:
@@ -131,6 +148,7 @@ class SessionManager:
             self.event_log.clear()
             self._prev_stage = "NORMAL"
             self.status = "RUNNING"
+            self.active_source_type = source_type
 
             self._worker_thread = threading.Thread(
                 target=self._run_loop, args=(source, source_type), daemon=True
@@ -163,6 +181,9 @@ class SessionManager:
             self.status = "COMPLETED"
 
     def _resolve_source_cap(self, source, source_type):
+        if source_type == "client_stream":
+            return None, 15.0, True
+
         if source_type == "webcam":
             try:
                 idx = int(source)
@@ -173,10 +194,14 @@ class SessionManager:
                 cap = cv2.VideoCapture(idx)
             return cap, 30.0, True
 
-        if source_type == "youtube":
+        if source_type in ("youtube", "yt"):
             try:
                 import yt_dlp
-                opts = {"format": "best[height<=720]/best", "quiet": True}
+                opts = {
+                    "format": "best[height<=720]/best", 
+                    "quiet": True,
+                    "extractor_args": {"youtube": {"player_client": ["android", "web"]}}
+                }
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     info = ydl.extract_info(str(source), download=False)
                     stream_url = info.get("url")
@@ -199,13 +224,13 @@ class SessionManager:
 
     def _run_loop(self, source, source_type):
         cap, fps, is_live = self._resolve_source_cap(source, source_type)
-        if not cap or not cap.isOpened():
+        if source_type != "client_stream" and (not cap or not cap.isOpened()):
             self.status = "ERROR"
             print(f"[Session] Failed to open source: {source} ({source_type})")
             return
 
-        fw = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280)
-        fh = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720)
+        fw = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280) if cap else 1280
+        fh = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720) if cap else 720
 
         # Artifact paths
         csv_path = self.run_dir / "log.csv"
@@ -250,12 +275,38 @@ class SessionManager:
                     time.sleep(0.05)
                     continue
 
-                ok, frame = cap.read()
-                if not ok or frame is None:
-                    if not is_live:
-                        break
-                    time.sleep(0.01)
-                    continue
+                if source_type == "client_stream":
+                    try:
+                        raw_data = self.client_frame_queue.get(timeout=0.2)
+                    except queue.Empty:
+                        continue
+
+                    if isinstance(raw_data, bytes):
+                        np_arr = np.frombuffer(raw_data, np.uint8)
+                        frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+                    elif isinstance(raw_data, np.ndarray):
+                        frame = raw_data
+                    else:
+                        frame = None
+
+                    if frame is None:
+                        continue
+
+                    cur_h, cur_w = frame.shape[:2]
+                    if cur_h != fh or cur_w != fw:
+                        fh, fw = cur_h, cur_w
+                        dynamics = CrowdDynamicsEngine((fh, fw))
+                        if writer is None and self.config.get("SAVE_LIVE_VIDEO", True):
+                            writer = cv2.VideoWriter(
+                                str(video_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (fw, fh)
+                            )
+                else:
+                    ok, frame = cap.read()
+                    if not ok or frame is None:
+                        if not is_live:
+                            break
+                        time.sleep(0.01)
+                        continue
 
                 self.frames_processed += 1
                 cur_wall = time.time()
@@ -421,7 +472,8 @@ class SessionManager:
                     self.latest_jpeg = buf.tobytes()
 
         finally:
-            cap.release()
+            if cap:
+                cap.release()
             if writer:
                 writer.release()
             csv_file.close()

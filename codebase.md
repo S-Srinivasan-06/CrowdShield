@@ -144,6 +144,7 @@ crowd_prototype/v0.3/
 | `POST` | `/api/config` | Validates and applies dynamic parameter updates on the fly. |
 | `POST` | `/api/overlays` | Toggles rendering of bounding boxes, track IDs, and velocity arrows. |
 | `POST` | `/api/upload` | Multipart form-data video upload with OpenCV resolution, FPS, duration, and size probing. |
+| `POST` | `/api/client_frame` | Ingests live JPEG frames directly from client web browser (`getUserMedia`) for server-side processing. |
 | `POST` | `/api/session/start` | Starts an analysis session with specified source (file, webcam, RTSP, YouTube), parameters, and optional ROI polygon. |
 | `POST` | `/api/session/pause` | Pauses video ingestion and inference loop. |
 | `POST` | `/api/session/resume` | Resumes video ingestion and inference loop. |
@@ -163,17 +164,14 @@ crowd_prototype/v0.3/
 ### `requirements.txt`
 
 ```text
-ultralytics>=8.4.0
-opencv-python
-numpy
-openvino
-onnxruntime
-huggingface_hub
-yt-dlp
-matplotlib
-fastapi>=0.100.0
-uvicorn>=0.22.0
-python-multipart>=0.0.6
+ultralytics>=8.0.0
+opencv-python>=4.8.0
+numpy>=1.23.0
+openvino>=2023.0.0
+onnxruntime>=1.15.0
+huggingface_hub>=0.19.0
+yt-dlp>=2023.10.0
+matplotlib>=3.7.0
 
 ```
 
@@ -181,16 +179,12 @@ python-multipart>=0.0.6
 
 ### `.gitignore`
 
-```gitignore
-venv/
-__pycache__/
-*.pt
-models/*.onnx
-models/*_openvino_model/
-data/outputs/
-.vscode/
-.idea/
-*.log
+```text
+# Output Artifacts & Runs
+data/outputs/*
+!data/outputs/.gitkeep
+data/runs/*
+!data/runs/.gitkeep
 
 ```
 
@@ -259,6 +253,7 @@ if __name__ == "__main__":
 Starts the full web platform on http://localhost:8000.
 Browser manages video uploads, sources, ROI boundaries, live overlays, and parameter tuning.
 """
+import os
 import sys
 from pathlib import Path
 
@@ -271,8 +266,8 @@ from src.server import start_server
 
 
 def main():
-    port = getattr(C, "WEB_PORT", 8000)
-    server = start_server(port=port)
+    port = int(os.environ.get("PORT", getattr(C, "WEB_PORT", 8000)))
+    server = start_server(port=port, host="0.0.0.0")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -693,9 +688,26 @@ class SessionManager:
         self._prev_stage = "NORMAL"
 
         # Worker threads & queues
+        self.active_source_type: str = "file"
+        self.client_frame_queue: queue.Queue = queue.Queue(maxsize=10)
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
+
+    def push_client_frame(self, frame_bytes: bytes) -> bool:
+        """Enqueue an incoming video frame (JPEG bytes) from a client browser/phone."""
+        if self.status != "RUNNING" or self.active_source_type != "client_stream":
+            return False
+        try:
+            if self.client_frame_queue.full():
+                try:
+                    self.client_frame_queue.get_nowait()
+                except queue.Empty:
+                    pass
+            self.client_frame_queue.put_nowait(frame_bytes)
+            return True
+        except Exception:
+            return False
 
     def load_model(self):
         if self.model is None:
@@ -742,6 +754,7 @@ class SessionManager:
             self.event_log.clear()
             self._prev_stage = "NORMAL"
             self.status = "RUNNING"
+            self.active_source_type = source_type
 
             self._worker_thread = threading.Thread(
                 target=self._run_loop, args=(source, source_type), daemon=True
@@ -774,6 +787,9 @@ class SessionManager:
             self.status = "COMPLETED"
 
     def _resolve_source_cap(self, source, source_type):
+        if source_type == "client_stream":
+            return None, 15.0, True
+
         if source_type == "webcam":
             try:
                 idx = int(source)
@@ -784,10 +800,14 @@ class SessionManager:
                 cap = cv2.VideoCapture(idx)
             return cap, 30.0, True
 
-        if source_type == "youtube":
+        if source_type in ("youtube", "yt"):
             try:
                 import yt_dlp
-                opts = {"format": "best[height<=720]/best", "quiet": True}
+                opts = {
+                    "format": "best[height<=720]/best", 
+                    "quiet": True,
+                    "extractor_args": {"youtube": {"player_client": ["android", "web"]}}
+                }
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     info = ydl.extract_info(str(source), download=False)
                     stream_url = info.get("url")
@@ -810,13 +830,13 @@ class SessionManager:
 
     def _run_loop(self, source, source_type):
         cap, fps, is_live = self._resolve_source_cap(source, source_type)
-        if not cap or not cap.isOpened():
+        if source_type != "client_stream" and (not cap or not cap.isOpened()):
             self.status = "ERROR"
             print(f"[Session] Failed to open source: {source} ({source_type})")
             return
 
-        fw = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280)
-        fh = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720)
+        fw = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280) if cap else 1280
+        fh = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720) if cap else 720
 
         # Artifact paths
         csv_path = self.run_dir / "log.csv"
@@ -861,12 +881,38 @@ class SessionManager:
                     time.sleep(0.05)
                     continue
 
-                ok, frame = cap.read()
-                if not ok or frame is None:
-                    if not is_live:
-                        break
-                    time.sleep(0.01)
-                    continue
+                if source_type == "client_stream":
+                    try:
+                        raw_data = self.client_frame_queue.get(timeout=0.2)
+                    except queue.Empty:
+                        continue
+
+                    if isinstance(raw_data, bytes):
+                        np_arr = np.frombuffer(raw_data, np.uint8)
+                        frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+                    elif isinstance(raw_data, np.ndarray):
+                        frame = raw_data
+                    else:
+                        frame = None
+
+                    if frame is None:
+                        continue
+
+                    cur_h, cur_w = frame.shape[:2]
+                    if cur_h != fh or cur_w != fw:
+                        fh, fw = cur_h, cur_w
+                        dynamics = CrowdDynamicsEngine((fh, fw))
+                        if writer is None and self.config.get("SAVE_LIVE_VIDEO", True):
+                            writer = cv2.VideoWriter(
+                                str(video_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (fw, fh)
+                            )
+                else:
+                    ok, frame = cap.read()
+                    if not ok or frame is None:
+                        if not is_live:
+                            break
+                        time.sleep(0.01)
+                        continue
 
                 self.frames_processed += 1
                 cur_wall = time.time()
@@ -1032,7 +1078,8 @@ class SessionManager:
                     self.latest_jpeg = buf.tobytes()
 
         finally:
-            cap.release()
+            if cap:
+                cap.release()
             if writer:
                 writer.release()
             csv_file.close()
@@ -1082,6 +1129,7 @@ import json
 import mimetypes
 import os
 import time
+import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -1153,7 +1201,7 @@ class UnifiedHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/")
 
-        if path == "" or path == "/index.html":
+        if path in ("", "/index.html", "/web", "/web/index.html"):
             index_path = WEB_DIR / "index.html"
             self._send_file(index_path)
             return
@@ -1228,7 +1276,10 @@ class UnifiedHandler(BaseHTTPRequestHandler):
             return
 
         # Static assets
-        static_file = WEB_DIR / path.lstrip("/")
+        rel_path = path.lstrip("/")
+        if rel_path.startswith("web/"):
+            rel_path = rel_path[4:]
+        static_file = WEB_DIR / rel_path
         if static_file.exists() and static_file.is_file():
             self._send_file(static_file)
             return
@@ -1291,6 +1342,26 @@ class UnifiedHandler(BaseHTTPRequestHandler):
                 body_json = json.loads(self.rfile.read(content_len).decode("utf-8"))
             except Exception:
                 body_json = {}
+
+        # ── Client Video Frame Upload (In-Browser / Phone Stream) ──
+        if path == "/api/client_frame":
+            if content_len > 0:
+                frame_bytes = self.rfile.read(content_len)
+                if "application/json" in ctype:
+                    try:
+                        data = json.loads(frame_bytes.decode("utf-8"))
+                        b64 = data.get("image", "")
+                        if "," in b64:
+                            b64 = b64.split(",", 1)[1]
+                        frame_bytes = base64.b64decode(b64)
+                    except Exception:
+                        frame_bytes = None
+                if frame_bytes:
+                    accepted = GLOBAL_SESSION.push_client_frame(frame_bytes)
+                    self._send_json(200, {"status": "ok" if accepted else "dropped"})
+                    return
+            self._send_json(400, {"error": "Invalid frame payload"})
+            return
 
         if path == "/api/config":
             params = body_json.get("params", {})
@@ -2625,6 +2696,7 @@ def resolve_source(src):
                 "format": "best[height<=720]/best",
                 "quiet": True,
                 "no_warnings": True,
+                "extractor_args": {"youtube": {"player_client": ["android", "web"]}}
             }
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(src, download=False)
@@ -3052,6 +3124,7 @@ if __name__ == "__main__":
 ```html
 <!doctype html>
 <html lang="en">
+
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -3059,12 +3132,14 @@ if __name__ == "__main__":
   <script src="https://cdn.tailwindcss.com"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Raleway:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Raleway:wght@400;500;600;700;800;900&display=swap"
+    rel="stylesheet">
   <style>
     * {
       font-family: 'Raleway', sans-serif !important;
       border-radius: 0px !important;
     }
+
     :root {
       --bg-black: #000000;
       --bg-panel: #111111;
@@ -3073,20 +3148,24 @@ if __name__ == "__main__":
       --border-gray: #333333;
       --border-muted: #555555;
     }
+
     body {
       background-color: var(--bg-black);
       color: #ffffff;
     }
+
     .neo-box {
       background-color: var(--bg-panel);
       border: 2px solid var(--border-white);
       box-shadow: 4px 4px 0px #ffffff;
     }
+
     .neo-box-gray {
       background-color: var(--bg-panel);
       border: 2px solid var(--border-gray);
       box-shadow: 3px 3px 0px #333333;
     }
+
     .neo-btn {
       background-color: #ffffff;
       color: #000000;
@@ -3096,15 +3175,18 @@ if __name__ == "__main__":
       box-shadow: 3px 3px 0px #888888;
       transition: transform 0.05s ease, box-shadow 0.05s ease;
     }
+
     .neo-btn:hover {
       background-color: #e5e5e5;
       box-shadow: 2px 2px 0px #888888;
       transform: translate(1px, 1px);
     }
+
     .neo-btn:active {
       box-shadow: 0px 0px 0px #888888;
       transform: translate(3px, 3px);
     }
+
     .neo-btn-dark {
       background-color: #1a1a1a;
       color: #ffffff;
@@ -3114,21 +3196,25 @@ if __name__ == "__main__":
       box-shadow: 3px 3px 0px #333333;
       transition: transform 0.05s ease, box-shadow 0.05s ease;
     }
+
     .neo-btn-dark:hover {
       background-color: #262626;
       border-color: #ffffff;
       box-shadow: 2px 2px 0px #ffffff;
       transform: translate(1px, 1px);
     }
+
     .neo-input {
       background-color: #000000;
       border: 2px solid var(--border-gray);
       color: #ffffff;
     }
+
     .neo-input:focus {
       border-color: #ffffff;
       outline: none;
     }
+
     /* Neobrutalist Range Slider */
     input[type=range] {
       -webkit-appearance: none;
@@ -3136,6 +3222,7 @@ if __name__ == "__main__":
       height: 8px;
       border: 1px solid var(--border-muted);
     }
+
     input[type=range]::-webkit-slider-thumb {
       -webkit-appearance: none;
       height: 18px;
@@ -3144,6 +3231,7 @@ if __name__ == "__main__":
       border: 2px solid #000000;
       cursor: pointer;
     }
+
     input[type=range]::-moz-range-thumb {
       height: 18px;
       width: 18px;
@@ -3151,11 +3239,32 @@ if __name__ == "__main__":
       border: 2px solid #000000;
       cursor: pointer;
     }
+
     /* Strictly 2-color Risk Stages */
-    .st-NORMAL { background: #000000; color: #ffffff; border: 2px solid #ffffff; }
-    .st-WATCH { background: #262626; color: #ffffff; border: 2px solid #ffffff; }
-    .st-WARNING { background: #525252; color: #ffffff; border: 2px solid #ffffff; }
-    .st-CRITICAL { background: #ffffff; color: #000000; border: 2px solid #000000; font-weight: 900; }
+    .st-NORMAL {
+      background: #000000;
+      color: #ffffff;
+      border: 2px solid #ffffff;
+    }
+
+    .st-WATCH {
+      background: #262626;
+      color: #ffffff;
+      border: 2px solid #ffffff;
+    }
+
+    .st-WARNING {
+      background: #525252;
+      color: #ffffff;
+      border: 2px solid #ffffff;
+    }
+
+    .st-CRITICAL {
+      background: #ffffff;
+      color: #000000;
+      border: 2px solid #000000;
+      font-weight: 900;
+    }
 
     /* Custom Checkbox */
     input[type=checkbox] {
@@ -3168,9 +3277,11 @@ if __name__ == "__main__":
       display: inline-grid;
       place-content: center;
     }
+
     input[type=checkbox]:checked {
       background: #ffffff;
     }
+
     input[type=checkbox]:checked::before {
       content: "";
       width: 8px;
@@ -3179,16 +3290,18 @@ if __name__ == "__main__":
     }
   </style>
 </head>
+
 <body class="p-4 md:p-6 min-h-screen overflow-y-auto flex flex-col gap-6">
 
   <!-- Top Navigation Header -->
   <header class="flex flex-wrap items-center justify-between gap-4 pb-4 border-b-2 border-white">
     <div class="flex items-center gap-4">
       <h1 class="text-2xl md:text-3xl font-black tracking-widest text-white uppercase">CROWDSHIELD</h1>
-      <span id="badge_status" class="px-3 py-1 text-xs font-black uppercase tracking-wider border-2 border-white bg-black text-white">IDLE</span>
+      <span id="badge_status"
+        class="px-3 py-1 text-xs font-black uppercase tracking-wider border-2 border-white bg-black text-white">IDLE</span>
       <span id="timer_display" class="text-xs font-bold uppercase tracking-wider text-neutral-400">ELAPSED: 00:00</span>
     </div>
-    
+
     <div class="flex items-center gap-3">
       <button id="btn_history" class="neo-btn-dark px-4 py-2 text-xs">History</button>
       <button id="btn_pause" class="neo-btn-dark px-4 py-2 text-xs hidden">Pause</button>
@@ -3199,26 +3312,34 @@ if __name__ == "__main__":
 
   <!-- Main Grid Layout (Naturally Scrollable) -->
   <main class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-    
+
     <!-- Left Column: Source Selection, Video Canvas, Overlays Toolbar -->
     <section class="lg:col-span-7 flex flex-col gap-4">
-      
+
       <!-- Source Ingestion Panel -->
       <div class="neo-box-gray p-4 flex flex-col gap-3">
         <div class="text-xs font-black uppercase tracking-wider text-neutral-400 border-b border-neutral-700 pb-2">
           Input Source
         </div>
-        
-        <div class="grid grid-cols-4 gap-2 text-xs font-bold uppercase">
+
+        <div class="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs font-bold uppercase">
           <button id="tab_file" class="p-2 border-2 border-white bg-white text-black text-center">Video File</button>
-          <button id="tab_webcam" class="p-2 border-2 border-neutral-700 bg-black text-neutral-400 hover:border-neutral-400 text-center">Webcam</button>
-          <button id="tab_rtsp" class="p-2 border-2 border-neutral-700 bg-black text-neutral-400 hover:border-neutral-400 text-center">RTSP</button>
-          <button id="tab_yt" class="p-2 border-2 border-neutral-700 bg-black text-neutral-400 hover:border-neutral-400 text-center">YouTube</button>
+          <button id="tab_devicecam"
+            class="p-2 border-2 border-neutral-700 bg-black text-neutral-400 hover:border-neutral-400 text-center">Phone
+            / Device Cam</button>
+          <button id="tab_webcam"
+            class="p-2 border-2 border-neutral-700 bg-black text-neutral-400 hover:border-neutral-400 text-center">Server
+            Cam</button>
+          <button id="tab_rtsp"
+            class="p-2 border-2 border-neutral-700 bg-black text-neutral-400 hover:border-neutral-400 text-center">RTSP</button>
+          <button id="tab_yt"
+            class="p-2 border-2 border-neutral-700 bg-black text-neutral-400 hover:border-neutral-400 text-center">YouTube</button>
         </div>
 
         <!-- File Upload Area -->
         <div id="src_file_area" class="flex flex-col gap-2">
-          <div id="dropzone" class="border-2 border-dashed border-neutral-600 hover:border-white p-4 text-center cursor-pointer bg-black transition">
+          <div id="dropzone"
+            class="border-2 border-dashed border-neutral-600 hover:border-white p-4 text-center cursor-pointer bg-black transition">
             <span id="file_label" class="text-xs font-bold uppercase tracking-wider text-neutral-300">
               Drag & Drop Video (MP4 / WebM) or <span class="text-white underline">Browse</span>
             </span>
@@ -3229,17 +3350,36 @@ if __name__ == "__main__":
 
         <!-- Input Box for Webcam/RTSP/YouTube -->
         <div id="src_input_area" class="hidden flex gap-2">
-          <input type="text" id="src_val" class="flex-1 neo-input px-3 py-2 text-xs font-mono" placeholder="Device index (0) or Stream URL">
+          <input type="text" id="src_val" class="flex-1 neo-input px-3 py-2 text-xs font-mono"
+            placeholder="Device index (0) or Stream URL">
+        </div>
+
+        <!-- In-Browser / Phone Device Camera Area -->
+        <div id="src_devicecam_area" class="hidden flex flex-col gap-2 bg-neutral-950 p-3 border-2 border-neutral-700">
+          <div class="flex items-center justify-between text-xs">
+            <span class="text-white font-bold uppercase tracking-wider">Camera Facing:</span>
+            <select id="device_cam_facing"
+              class="neo-input px-2 py-1 text-xs font-mono bg-black text-white border border-neutral-600">
+              <option value="environment">Rear / Environment (Crowd View)</option>
+              <option value="user">Front / Selfie (User View)</option>
+            </select>
+          </div>
+          <p class="text-[11px] text-neutral-400 uppercase leading-snug">
+            Your browser will request native camera permission when you click <span class="text-white font-bold">START
+              SESSION</span>. Streamed live to Python AI.
+          </p>
         </div>
       </div>
 
       <!-- Live Video Viewport Container -->
-      <div class="relative bg-black border-2 border-white w-full aspect-video flex items-center justify-center overflow-hidden">
+      <div
+        class="relative bg-black border-2 border-white w-full aspect-video flex items-center justify-center overflow-hidden">
         <img id="video_feed" class="w-full h-full object-contain" alt="Live Feed Viewport">
         <canvas id="roi_canvas" class="absolute inset-0 w-full h-full cursor-crosshair"></canvas>
-        
+
         <!-- Live Hazard Banner (Strict 2-Color Neobrutalism) -->
-        <div id="risk_banner" class="absolute top-3 left-3 px-4 py-1.5 text-xs font-black uppercase tracking-wider st-NORMAL">
+        <div id="risk_banner"
+          class="absolute top-3 left-3 px-4 py-1.5 text-xs font-black uppercase tracking-wider st-NORMAL">
           NORMAL · 0% (SMA)
         </div>
       </div>
@@ -3261,10 +3401,12 @@ if __name__ == "__main__":
             <span>Vectors</span>
           </label>
         </div>
-        
+
         <div class="flex items-center gap-3">
-          <span id="roi_status" class="text-[11px] text-neutral-400 lowercase">click canvas to add ROI polygon points</span>
-          <button id="btn_clear_roi" class="px-2.5 py-1 bg-black border border-white text-white hover:bg-neutral-800 text-[11px] uppercase font-bold">
+          <span id="roi_status" class="text-[11px] text-neutral-400 lowercase">click canvas to add ROI polygon
+            points</span>
+          <button id="btn_clear_roi"
+            class="px-2.5 py-1 bg-black border border-white text-white hover:bg-neutral-800 text-[11px] uppercase font-bold">
             Clear ROI
           </button>
         </div>
@@ -3274,14 +3416,15 @@ if __name__ == "__main__":
 
     <!-- Right Column: Real-Time Metrics & Detailed Parameter Controls -->
     <section class="lg:col-span-5 flex flex-col gap-4">
-      
+
       <!-- Metrics Dashboard Panel -->
       <div class="neo-box p-4 flex flex-col gap-3">
-        <div class="text-xs font-black uppercase tracking-wider text-white border-b-2 border-white pb-2 flex justify-between">
+        <div
+          class="text-xs font-black uppercase tracking-wider text-white border-b-2 border-white pb-2 flex justify-between">
           <span>Telemetry Dynamics</span>
           <span class="text-neutral-400">SMA Smoothing</span>
         </div>
-        
+
         <div class="grid grid-cols-3 gap-2 text-center">
           <div class="bg-black border border-neutral-700 p-2">
             <div class="text-[9px] font-bold text-neutral-400 uppercase tracking-wider">COUNT</div>
@@ -3324,7 +3467,8 @@ if __name__ == "__main__":
 
       <!-- Full Parameter Controls with Clear Explanations -->
       <div class="neo-box p-4 flex flex-col gap-4 text-xs">
-        <div class="text-xs font-black uppercase tracking-wider text-white border-b-2 border-white pb-2 flex justify-between">
+        <div
+          class="text-xs font-black uppercase tracking-wider text-white border-b-2 border-white pb-2 flex justify-between">
           <span>Parameters & Sensitivity</span>
           <span class="text-neutral-400 text-[10px]">Real-Time Sync</span>
         </div>
@@ -3333,70 +3477,85 @@ if __name__ == "__main__":
         <div class="flex flex-col gap-1">
           <div class="flex items-center justify-between">
             <span class="font-bold uppercase tracking-wider text-white">Confidence Floor (CONF)</span>
-            <input type="number" id="num_CONF" min="0.001" max="1" step="0.005" value="0.02" class="w-16 neo-input text-right px-1.5 py-0.5 font-mono text-xs">
+            <input type="number" id="num_CONF" min="0.001" max="1" step="0.005" value="0.02"
+              class="w-16 neo-input text-right px-1.5 py-0.5 font-mono text-xs">
           </div>
           <input type="range" id="rng_CONF" min="0.001" max="1" step="0.005" value="0.02" class="w-full">
-          <p class="text-[11px] text-neutral-400">Baseline detection confidence floor. Lower values capture distant small heads; higher values eliminate false positives.</p>
+          <p class="text-[11px] text-neutral-400">Baseline detection confidence floor. Lower values capture distant
+            small heads; higher values eliminate false positives.</p>
         </div>
 
         <!-- IOU Slider -->
         <div class="flex flex-col gap-1 border-t border-neutral-800 pt-3">
           <div class="flex items-center justify-between">
             <span class="font-bold uppercase tracking-wider text-white">NMS IoU Threshold</span>
-            <input type="number" id="num_IOU" min="0.01" max="1" step="0.05" value="0.60" class="w-16 neo-input text-right px-1.5 py-0.5 font-mono text-xs">
+            <input type="number" id="num_IOU" min="0.01" max="1" step="0.05" value="0.60"
+              class="w-16 neo-input text-right px-1.5 py-0.5 font-mono text-xs">
           </div>
           <input type="range" id="rng_IOU" min="0.01" max="1" step="0.05" value="0.60" class="w-full">
-          <p class="text-[11px] text-neutral-400">Non-maximum suppression overlap threshold. Lower values aggressively merge duplicate overlapping head boxes.</p>
+          <p class="text-[11px] text-neutral-400">Non-maximum suppression overlap threshold. Lower values aggressively
+            merge duplicate overlapping head boxes.</p>
         </div>
 
         <!-- Centroid Search Scale -->
         <div class="flex flex-col gap-1 border-t border-neutral-800 pt-3">
           <div class="flex items-center justify-between">
             <span class="font-bold uppercase tracking-wider text-white">Kinematic Search Scale</span>
-            <input type="number" id="num_TRACK_MAX_DISPLACEMENT_SCALE" min="0.5" max="10" step="0.5" value="4.0" class="w-16 neo-input text-right px-1.5 py-0.5 font-mono text-xs">
+            <input type="number" id="num_TRACK_MAX_DISPLACEMENT_SCALE" min="0.5" max="10" step="0.5" value="4.0"
+              class="w-16 neo-input text-right px-1.5 py-0.5 font-mono text-xs">
           </div>
-          <input type="range" id="rng_TRACK_MAX_DISPLACEMENT_SCALE" min="0.5" max="10" step="0.5" value="4.0" class="w-full">
-          <p class="text-[11px] text-neutral-400">Centroid search cone radius multiplier relative to head scale. Higher values maintain tracking during fast motion.</p>
+          <input type="range" id="rng_TRACK_MAX_DISPLACEMENT_SCALE" min="0.5" max="10" step="0.5" value="4.0"
+            class="w-full">
+          <p class="text-[11px] text-neutral-400">Centroid search cone radius multiplier relative to head scale. Higher
+            values maintain tracking during fast motion.</p>
         </div>
 
         <!-- KDE Gamma -->
         <div class="flex flex-col gap-1 border-t border-neutral-800 pt-3">
           <div class="flex items-center justify-between">
             <span class="font-bold uppercase tracking-wider text-white">KDE Splat Gamma</span>
-            <input type="number" id="num_KDE_GAMMA" min="0.1" max="3" step="0.1" value="0.8" class="w-16 neo-input text-right px-1.5 py-0.5 font-mono text-xs">
+            <input type="number" id="num_KDE_GAMMA" min="0.1" max="3" step="0.1" value="0.8"
+              class="w-16 neo-input text-right px-1.5 py-0.5 font-mono text-xs">
           </div>
           <input type="range" id="rng_KDE_GAMMA" min="0.1" max="3" step="0.1" value="0.8" class="w-full">
-          <p class="text-[11px] text-neutral-400">Gaussian kernel standard deviation factor for continuous spatial crowd density mapping.</p>
+          <p class="text-[11px] text-neutral-400">Gaussian kernel standard deviation factor for continuous spatial crowd
+            density mapping.</p>
         </div>
 
         <!-- Pressure Limit -->
         <div class="flex flex-col gap-1 border-t border-neutral-800 pt-3">
           <div class="flex items-center justify-between">
             <span class="font-bold uppercase tracking-wider text-white">Pressure Ceiling P_CRIT (k)</span>
-            <input type="number" id="num_RISK_P_CRIT" min="10" max="2000" step="10" value="450" class="w-16 neo-input text-right px-1.5 py-0.5 font-mono text-xs">
+            <input type="number" id="num_RISK_P_CRIT" min="10" max="2000" step="10" value="450"
+              class="w-16 neo-input text-right px-1.5 py-0.5 font-mono text-xs">
           </div>
           <input type="range" id="rng_RISK_P_CRIT" min="10" max="2000" step="10" value="450" class="w-full">
-          <p class="text-[11px] text-neutral-400">Helbing crowd pressure saturation ceiling (P = ρ · Var(v), in thousands) representing severe mechanical compression.</p>
+          <p class="text-[11px] text-neutral-400">Helbing crowd pressure saturation ceiling (P = ρ · Var(v), in
+            thousands) representing severe mechanical compression.</p>
         </div>
 
         <!-- Density Crush Limit -->
         <div class="flex flex-col gap-1 border-t border-neutral-800 pt-3">
           <div class="flex items-center justify-between">
             <span class="font-bold uppercase tracking-wider text-white">Density Crush Limit (DENS_CRIT)</span>
-            <input type="number" id="num_RISK_DENS_CRIT" min="2" max="50" step="1" value="18" class="w-16 neo-input text-right px-1.5 py-0.5 font-mono text-xs">
+            <input type="number" id="num_RISK_DENS_CRIT" min="2" max="50" step="1" value="18"
+              class="w-16 neo-input text-right px-1.5 py-0.5 font-mono text-xs">
           </div>
           <input type="range" id="rng_RISK_DENS_CRIT" min="2" max="50" step="1" value="18" class="w-full">
-          <p class="text-[11px] text-neutral-400">Critical continuous crowd density threshold for stampede risk calculation.</p>
+          <p class="text-[11px] text-neutral-400">Critical continuous crowd density threshold for stampede risk
+            calculation.</p>
         </div>
 
         <!-- Minimum Crowd Count Floor -->
         <div class="flex flex-col gap-1 border-t border-neutral-800 pt-3">
           <div class="flex items-center justify-between">
             <span class="font-bold uppercase tracking-wider text-white">Count Gate Floor</span>
-            <input type="number" id="num_RISK_COUNT_FLOOR" min="0" max="200" step="5" value="35" class="w-16 neo-input text-right px-1.5 py-0.5 font-mono text-xs">
+            <input type="number" id="num_RISK_COUNT_FLOOR" min="0" max="200" step="5" value="35"
+              class="w-16 neo-input text-right px-1.5 py-0.5 font-mono text-xs">
           </div>
           <input type="range" id="rng_RISK_COUNT_FLOOR" min="0" max="200" step="5" value="35" class="w-full">
-          <p class="text-[11px] text-neutral-400">Minimum instantaneous crowd count required before activating Watch, Warning, and Critical hazard stages.</p>
+          <p class="text-[11px] text-neutral-400">Minimum instantaneous crowd count required before activating Watch,
+            Warning, and Critical hazard stages.</p>
         </div>
 
       </div>
@@ -3418,6 +3577,8 @@ if __name__ == "__main__":
   </div>
 
   <script>
+    const api = path => path;
+
     let activeSource = { type: 'file', val: '' };
     let roiPoints = [];
     let schemaPresets = {};
@@ -3425,7 +3586,7 @@ if __name__ == "__main__":
     const $ = id => document.getElementById(id);
 
     // Linked Sliders + Numbers
-    function linkInputs(param, scale=1) {
+    function linkInputs(param, scale = 1) {
       const rng = $('rng_' + param), num = $('num_' + param);
       if (!rng || !num) return;
       rng.addEventListener('input', () => {
@@ -3447,7 +3608,7 @@ if __name__ == "__main__":
     linkInputs('RISK_COUNT_FLOOR');
 
     function pushParam(key, value) {
-      fetch('/api/config', {
+      fetch(api('/api/config'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ params: { [key]: value } })
@@ -3457,7 +3618,7 @@ if __name__ == "__main__":
     // Source Tabs (Neobrutalist Styling)
     function setSourceTab(type) {
       activeSource.type = type;
-      const tabs = ['file', 'webcam', 'rtsp', 'yt'];
+      const tabs = ['file', 'devicecam', 'webcam', 'rtsp', 'yt'];
       tabs.forEach(t => {
         const btn = $('tab_' + t);
         if (t === type) {
@@ -3468,7 +3629,8 @@ if __name__ == "__main__":
       });
 
       $('src_file_area').classList.toggle('hidden', type !== 'file');
-      $('src_input_area').classList.toggle('hidden', type === 'file');
+      $('src_input_area').classList.toggle('hidden', type === 'file' || type === 'devicecam');
+      $('src_devicecam_area').classList.toggle('hidden', type !== 'devicecam');
 
       if (type === 'webcam') $('src_val').value = '0';
       if (type === 'rtsp') $('src_val').placeholder = 'rtsp://... or http://...';
@@ -3476,6 +3638,7 @@ if __name__ == "__main__":
     }
 
     $('tab_file').onclick = () => setSourceTab('file');
+    $('tab_devicecam').onclick = () => setSourceTab('devicecam');
     $('tab_webcam').onclick = () => setSourceTab('webcam');
     $('tab_rtsp').onclick = () => setSourceTab('rtsp');
     $('tab_yt').onclick = () => setSourceTab('yt');
@@ -3497,7 +3660,7 @@ if __name__ == "__main__":
       const fd = new FormData();
       fd.append('file', file);
       $('file_label').textContent = 'Uploading ' + file.name + '...';
-      fetch('/api/upload', { method: 'POST', body: fd })
+      fetch(api('/api/upload'), { method: 'POST', body: fd })
         .then(r => r.json())
         .then(data => {
           activeSource.val = data.filepath;
@@ -3570,30 +3733,30 @@ if __name__ == "__main__":
 
         const size = isHovered ? 12 : 9;
         ctx.fillStyle = isHovered ? '#ffffff' : '#e5e5e5';
-        ctx.fillRect(cx - size/2, cy - size/2, size, size);
+        ctx.fillRect(cx - size / 2, cy - size / 2, size, size);
         ctx.lineWidth = 2;
         ctx.strokeStyle = '#000000';
-        ctx.strokeRect(cx - size/2, cy - size/2, size, size);
+        ctx.strokeRect(cx - size / 2, cy - size / 2, size, size);
 
         // Point Label
         ctx.fillStyle = '#ffffff';
         ctx.font = 'bold 10px monospace';
-        ctx.fillText(`P${i+1}`, cx + 7, cy - 7);
+        ctx.fillText(`P${i + 1}`, cx + 7, cy - 7);
       }
     }
 
     function syncROIBoundary() {
       const polygon = roiPoints.length >= 3 ? roiPoints : null;
-      fetch('/api/config', {
+      fetch(api('/api/config'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ roi_polygon: polygon })
       });
-      $('roi_status').textContent = roiPoints.length >= 3 
+      $('roi_status').textContent = roiPoints.length >= 3
         ? `ROI active (${roiPoints.length} points — drag handles to reshape)`
-        : roiPoints.length > 0 
-        ? `ROI setup (${roiPoints.length}/3 min points)` 
-        : 'click canvas to add ROI points';
+        : roiPoints.length > 0
+          ? `ROI setup (${roiPoints.length}/3 min points)`
+          : 'click canvas to add ROI points';
     }
 
     roiCanvas.addEventListener('mousedown', e => {
@@ -3679,7 +3842,7 @@ if __name__ == "__main__":
     // Overlay Toggles
     ['boxes', 'ids', 'vel'].forEach(k => {
       $(`chk_${k}`).onchange = () => {
-        fetch('/api/overlays', {
+        fetch(api('/api/overlays'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -3692,34 +3855,51 @@ if __name__ == "__main__":
     });
 
     // Session Controls (Start / Pause / Stop)
-    $('btn_start').onclick = () => {
-      const src = activeSource.type === 'file' ? (activeSource.val || 'data/videos/easy.mp4') : $('src_val').value;
-      fetch('/api/session/start', {
+    $('btn_start').onclick = async () => {
+      let srcType = activeSource.type;
+      let srcVal = activeSource.type === 'file' ? (activeSource.val || 'data/videos/easy.mp4') : $('src_val').value;
+
+      if (srcType === 'devicecam') {
+        srcType = 'client_stream';
+        srcVal = 'device_cam';
+        try {
+          await startClientCamera();
+        } catch (err) {
+          alert("Camera Error: " + err.message);
+          return;
+        }
+      }
+
+      fetch(api('/api/session/start'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          source_type: activeSource.type,
-          source: src,
+          source_type: srcType,
+          source: srcVal,
           roi_polygon: roiPoints.length >= 3 ? roiPoints : null
         })
       }).then(r => r.json()).then(res => {
         if (!res.error) {
-          $('video_feed').src = '/video?' + Date.now();
+          $('video_feed').src = api('/video?') + Date.now();
           setRunningState(true);
         } else {
           alert(res.error);
+          stopClientCamera();
         }
       });
     };
 
     $('btn_pause').onclick = () => {
       const isPaused = $('btn_pause').textContent === 'Resume';
-      fetch(isPaused ? '/api/session/resume' : '/api/session/pause', { method: 'POST' })
+      fetch(api(isPaused ? '/api/session/resume' : '/api/session/pause'), { method: 'POST' })
         .then(() => $('btn_pause').textContent = isPaused ? 'Pause' : 'Resume');
     };
 
     $('btn_stop').onclick = () => {
-      fetch('/api/session/stop', { method: 'POST' }).then(() => setRunningState(false));
+      fetch(api('/api/session/stop'), { method: 'POST' }).then(() => {
+        setRunningState(false);
+        stopClientCamera();
+      });
     };
 
     function setRunningState(running) {
@@ -3729,8 +3909,80 @@ if __name__ == "__main__":
       $('btn_stop').classList.toggle('hidden', !running);
     }
 
+    // ── In-Browser Device & Phone Camera Streaming ──
+    let clientMediaStream = null;
+    let clientCaptureInterval = null;
+    const clientHiddenVideo = document.createElement('video');
+    clientHiddenVideo.setAttribute('playsinline', '');
+    clientHiddenVideo.setAttribute('muted', '');
+    clientHiddenVideo.muted = true;
+    const clientHiddenCanvas = document.createElement('canvas');
+    const clientHiddenCtx = clientHiddenCanvas.getContext('2d');
+    let isSendingClientFrame = false;
+
+    async function startClientCamera() {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        throw new Error('Camera API requires HTTPS or localhost');
+      }
+      const facing = $('device_cam_facing') ? $('device_cam_facing').value : 'environment';
+      const constraints = {
+        audio: false,
+        video: {
+          facingMode: { ideal: facing },
+          width: { ideal: 1280, max: 1920 },
+          height: { ideal: 720, max: 1080 }
+        }
+      };
+      clientMediaStream = await navigator.mediaDevices.getUserMedia(constraints);
+      clientHiddenVideo.srcObject = clientMediaStream;
+      await clientHiddenVideo.play();
+
+      if (clientCaptureInterval) clearInterval(clientCaptureInterval);
+      clientCaptureInterval = setInterval(sendClientFrame, 66); // ~15 FPS
+    }
+
+    function stopClientCamera() {
+      if (clientCaptureInterval) {
+        clearInterval(clientCaptureInterval);
+        clientCaptureInterval = null;
+      }
+      if (clientMediaStream) {
+        clientMediaStream.getTracks().forEach(track => track.stop());
+        clientMediaStream = null;
+      }
+      clientHiddenVideo.srcObject = null;
+      isSendingClientFrame = false;
+    }
+
+    function sendClientFrame() {
+      if (isSendingClientFrame || !isRunning || activeSource.type !== 'devicecam') return;
+      if (!clientHiddenVideo.videoWidth || !clientHiddenVideo.videoHeight) return;
+
+      if (clientHiddenCanvas.width !== clientHiddenVideo.videoWidth) {
+        clientHiddenCanvas.width = clientHiddenVideo.videoWidth;
+        clientHiddenCanvas.height = clientHiddenVideo.videoHeight;
+      }
+
+      clientHiddenCtx.drawImage(clientHiddenVideo, 0, 0, clientHiddenCanvas.width, clientHiddenCanvas.height);
+      isSendingClientFrame = true;
+
+      clientHiddenCanvas.toBlob(blob => {
+        if (!blob) {
+          isSendingClientFrame = false;
+          return;
+        }
+        fetch(api('/api/client_frame'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'image/jpeg' },
+          body: blob
+        }).catch(() => { }).finally(() => {
+          isSendingClientFrame = false;
+        });
+      }, 'image/jpeg', 0.75);
+    }
+
     // Presets
-    fetch('/api/config/schema').then(r => r.json()).then(data => {
+    fetch(api('/api/config/schema')).then(r => r.json()).then(data => {
       schemaPresets = data.presets || {};
     });
 
@@ -3744,7 +3996,7 @@ if __name__ == "__main__":
         if (rng) rng.value = val;
         if (num) num.value = val;
       });
-      fetch('/api/config', {
+      fetch(api('/api/config'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ params: p })
@@ -3759,7 +4011,7 @@ if __name__ == "__main__":
     $('btn_close_history').onclick = () => $('history_modal').classList.add('hidden');
 
     function loadHistory() {
-      fetch('/api/runs').then(r => r.json()).then(runs => {
+      fetch(api('/api/runs')).then(r => r.json()).then(runs => {
         const hl = $('history_list');
         if (!runs || runs.length === 0) {
           hl.innerHTML = '<p class="text-xs text-neutral-500 text-center py-4 uppercase">No completed runs recorded yet.</p>';
@@ -3769,13 +4021,13 @@ if __name__ == "__main__":
           <div class="bg-neutral-950 p-3 border-2 border-neutral-700 flex items-center justify-between text-xs">
             <div>
               <div class="font-black text-white uppercase">${r.run_id} <span class="text-[10px] text-neutral-400 font-normal">(${r.source})</span></div>
-              <div class="text-[11px] text-neutral-400 mt-1 uppercase">Duration: ${r.elapsed_sec}s | Peak: ${r.peak_crowd} heads | Max Risk: ${(r.max_risk*100).toFixed(0)}%</div>
+              <div class="text-[11px] text-neutral-400 mt-1 uppercase">Duration: ${r.elapsed_sec}s | Peak: ${r.peak_crowd} heads | Max Risk: ${(r.max_risk * 100).toFixed(0)}%</div>
             </div>
             <div class="flex gap-3 font-black text-[11px] uppercase">
-              <a href="/api/runs/${r.run_id}/download/csv" class="text-white hover:underline border-b border-white">CSV</a>
-              <a href="/api/runs/${r.run_id}/download/plot" class="text-white hover:underline border-b border-white">Plot</a>
-              <a href="/api/runs/${r.run_id}/download/video" class="text-white hover:underline border-b border-white">Video</a>
-              <a href="/api/runs/${r.run_id}/download/summary" class="text-neutral-400 hover:underline border-b border-neutral-400">JSON</a>
+              <a href="${api('/api/runs/' + r.run_id + '/download/csv')}" class="text-white hover:underline border-b border-white">CSV</a>
+              <a href="${api('/api/runs/' + r.run_id + '/download/plot')}" class="text-white hover:underline border-b border-white">Plot</a>
+              <a href="${api('/api/runs/' + r.run_id + '/download/video')}" class="text-white hover:underline border-b border-white">Video</a>
+              <a href="${api('/api/runs/' + r.run_id + '/download/summary')}" class="text-neutral-400 hover:underline border-b border-neutral-400">JSON</a>
             </div>
           </div>
         `).join('');
@@ -3783,18 +4035,17 @@ if __name__ == "__main__":
     }
 
     // SSE Metrics Listener
-    const sse = new EventSource('/stream');
+    const sse = new EventSource(api('/stream'));
     sse.onmessage = e => {
       const data = JSON.parse(e.data);
       const m = data.metrics || {};
       const status = data.status || 'IDLE';
-      
+
       $('badge_status').textContent = status;
-      $('badge_status').className = `px-3 py-1 text-xs font-black uppercase tracking-wider border-2 border-white ${
-        status === 'RUNNING' ? 'bg-white text-black' :
-        status === 'PAUSED' ? 'bg-neutral-800 text-white' :
-        'bg-black text-white'
-      }`;
+      $('badge_status').className = `px-3 py-1 text-xs font-black uppercase tracking-wider border-2 border-white ${status === 'RUNNING' ? 'bg-white text-black' :
+          status === 'PAUSED' ? 'bg-neutral-800 text-white' :
+            'bg-black text-white'
+        }`;
 
       if (status === 'COMPLETED' && isRunning) {
         setRunningState(false);
@@ -3812,10 +4063,10 @@ if __name__ == "__main__":
       $('m_pres').textContent = ((m.max_pressure_sma || 0) / 1000).toFixed(0) + 'k';
       $('m_turb').textContent = (m.turbulence_index_sma || 0).toFixed(1);
       $('m_coh').textContent = (m.flow_coherence_sma || 0).toFixed(2);
-      
+
       const risk = m.risk_score_sma || 0;
       $('m_risk').textContent = risk.toFixed(2);
-      
+
       const banner = $('risk_banner');
       const stage = m.alert_name || 'NORMAL';
       banner.className = `absolute top-3 left-3 px-4 py-1.5 text-xs font-black uppercase tracking-wider st-${stage}`;
@@ -3823,23 +4074,6 @@ if __name__ == "__main__":
     };
   </script>
 </body>
+
 </html>
-
 ```
-
----
-
----
-
-## Log Output Schema (`data/runs/{run_id}/log.csv`)
-
-44 total structured time-series columns exported every 0.25s:
-
-| Group | Columns | Description |
-|---|---|---|
-| **Time** | `time_sec`, `sys_time` | Video timestamp (s) and Unix epoch wall-clock timestamp. |
-| **Instantaneous Physics** | `count`, `density_score`, `peak_density`, `danger_area_pct`, `crowd_entropy`, `max_pressure`, `mean_momentum`, `turbulence_index`, `flow_coherence` | Real-time continuous crowd state metrics. |
-| **Rolling SMA (20-tick)** | `*_sma` for all 9 physics metrics | Moving average smoothing out transient high-frequency noise. |
-| **Rolling STD (20-tick)** | `*_std` for all 9 physics metrics | Local variance measuring crowd instability over time. |
-| **Rolling Z-Score** | `*_z` for all 9 physics metrics | Statistical anomaly indicator $z = (x - \mu)/\sigma$. |
-| **Risk Classifier** | `risk_score_5s`, `risk_score_sma`, `alert_stage`, `alert_name`, `p_sma5s`, `dens_sma5s` | Dual-gated smoothed risk score $\in [0, 1]$ and categorical stage (`NORMAL`/`WATCH`/`WARNING`/`CRITICAL`). |

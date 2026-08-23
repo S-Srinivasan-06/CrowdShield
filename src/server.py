@@ -9,6 +9,7 @@ import json
 import mimetypes
 import os
 import time
+import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -80,7 +81,7 @@ class UnifiedHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/")
 
-        if path == "" or path == "/index.html":
+        if path in ("", "/index.html", "/web", "/web/index.html"):
             index_path = WEB_DIR / "index.html"
             self._send_file(index_path)
             return
@@ -155,7 +156,10 @@ class UnifiedHandler(BaseHTTPRequestHandler):
             return
 
         # Static assets
-        static_file = WEB_DIR / path.lstrip("/")
+        rel_path = path.lstrip("/")
+        if rel_path.startswith("web/"):
+            rel_path = rel_path[4:]
+        static_file = WEB_DIR / rel_path
         if static_file.exists() and static_file.is_file():
             self._send_file(static_file)
             return
@@ -218,6 +222,26 @@ class UnifiedHandler(BaseHTTPRequestHandler):
                 body_json = json.loads(self.rfile.read(content_len).decode("utf-8"))
             except Exception:
                 body_json = {}
+
+        # ── Client Video Frame Upload (In-Browser / Phone Stream) ──
+        if path == "/api/client_frame":
+            if content_len > 0:
+                frame_bytes = self.rfile.read(content_len)
+                if "application/json" in ctype:
+                    try:
+                        data = json.loads(frame_bytes.decode("utf-8"))
+                        b64 = data.get("image", "")
+                        if "," in b64:
+                            b64 = b64.split(",", 1)[1]
+                        frame_bytes = base64.b64decode(b64)
+                    except Exception:
+                        frame_bytes = None
+                if frame_bytes:
+                    accepted = GLOBAL_SESSION.push_client_frame(frame_bytes)
+                    self._send_json(200, {"status": "ok" if accepted else "dropped"})
+                    return
+            self._send_json(400, {"error": "Invalid frame payload"})
+            return
 
         if path == "/api/config":
             params = body_json.get("params", {})
