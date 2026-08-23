@@ -13,9 +13,12 @@ if str(ROOT_DIR) not in sys.path:
 
 import src.config as C
 from src.server import start_server
+from setup_model import setup
 
 
 def main():
+    print("[Startup] Ensuring YOLO model is downloaded and exported...")
+    setup()
     port = int(os.environ.get("PORT", getattr(C, "WEB_PORT", 8000)))
     server = start_server(port=port, host="0.0.0.0")
     try:

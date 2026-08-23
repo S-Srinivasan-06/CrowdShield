@@ -21,8 +21,7 @@ def setup():
         )
     except Exception as e:
         print(f"Download failed: {e}")
-        print("Manually place a head-detection .pt in models/ and export.")
-        return
+        raise RuntimeError(f"Failed to download model from HuggingFace: {e}")
 
     model = YOLO(pt_path)
 
@@ -40,6 +39,10 @@ def setup():
         if os.path.exists(out) and out != target_onnx:
             shutil.move(out, target_onnx)
 
+    if not os.path.exists(target_vino):
+        raise RuntimeError(f"OpenVINO model missing after export: {target_vino}")
+    if not os.path.exists(target_onnx):
+        raise RuntimeError(f"ONNX model missing after export: {target_onnx}")
     print("Done. Models ready in models/")
 
 
