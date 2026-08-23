@@ -357,14 +357,23 @@ RUN_TTL_SEC = 15 * 60          # delete anything older than 15 minutes
 CLEANUP_SWEEP_SEC = 60         # check every 60 seconds
 
 def _cleanup_loop():
-    """Background janitor: removes run artifacts and uploads older than RUN_TTL_SEC."""
+    """Background janitor: removes old artifacts and clears stuck RAM sessions."""
     while True:
         time.sleep(CLEANUP_SWEEP_SEC)
         try:
             now = time.time()
+            
+            # ── 1. Clear stuck sessions from RAM (60s idle timeout) ──
+            if GLOBAL_SESSION.status in ("RUNNING", "PAUSED") and GLOBAL_SESSION.active_source_type == "client_stream":
+                last_active = getattr(GLOBAL_SESSION, "last_active_time", now)
+                if now - last_active > 60:
+                    print("[Cleanup] Client idle for 60s. Wiping stuck session from RAM...")
+                    GLOBAL_SESSION.stop_session()
+            
+            # ── 2. Clean old run directories from Disk ──
             active_run = GLOBAL_SESSION.run_id
             active_source = getattr(GLOBAL_SESSION, "source_desc", "") or ""
-            # Clean old run directories (never the currently active run)
+            
             if RUNS_DIR.exists():
                 for d in list(RUNS_DIR.iterdir()):
                     if not d.is_dir() or not d.name.startswith("run_"):
@@ -374,7 +383,8 @@ def _cleanup_loop():
                     if now - d.stat().st_mtime > RUN_TTL_SEC:
                         shutil.rmtree(d, ignore_errors=True)
                         print(f"[Cleanup] Auto-deleted old run: {d.name}")
-            # Clean old uploaded videos (never the file used by the active session)
+                        
+            # ── 3. Clean old uploaded videos from Disk ──
             if UPLOAD_DIR.exists():
                 for f in list(UPLOAD_DIR.iterdir()):
                     if not f.is_file():
@@ -384,6 +394,7 @@ def _cleanup_loop():
                     if now - f.stat().st_mtime > RUN_TTL_SEC:
                         f.unlink(missing_ok=True)
                         print(f"[Cleanup] Auto-deleted old upload: {f.name}")
+                        
         except Exception as e:
             print(f"[Cleanup] Error: {e}")
 

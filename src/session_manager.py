@@ -59,6 +59,7 @@ class SessionManager:
         self.elapsed_time: float = 0.0
         self.frames_processed: int = 0
         self.inferences_count: int = 0
+        self.last_active_time: float = time.time()
 
         # Dynamic Configurations & Overlays
         self.config = {k: v["default"] for k, v in schema.PARAM_SCHEMA.items()}
@@ -99,6 +100,7 @@ class SessionManager:
                 except queue.Empty:
                     pass
             self.client_frame_queue.put_nowait(frame_bytes)
+            self.last_active_time = time.time()
             return True
         except Exception:
             return False
@@ -145,6 +147,7 @@ class SessionManager:
             self._pause_event.clear()
             self.frames_processed = 0
             self.inferences_count = 0
+            self.last_active_time = time.time()
             self.event_log.clear()
             self._prev_stage = "NORMAL"
             self.status = "RUNNING"
