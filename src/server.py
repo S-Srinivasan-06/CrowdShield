@@ -10,6 +10,8 @@ import mimetypes
 import os
 import time
 import base64
+import shutil
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -289,6 +291,21 @@ class UnifiedHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"status": "stopped"})
             return
 
+        # ── Delete a specific run (dustbin button) ──
+        if path.startswith("/api/runs/") and path.endswith("/delete"):
+            parts = path.split("/")
+            run_id = parts[3] if len(parts) >= 4 else ""
+            if not run_id or ".." in run_id or "/" in run_id or "\\" in run_id:
+                self._send_json(400, {"error": "Invalid run ID"})
+                return
+            target_dir = RUNS_DIR / run_id
+            if target_dir.exists() and target_dir.is_dir():
+                shutil.rmtree(target_dir, ignore_errors=True)
+                self._send_json(200, {"status": "deleted", "run_id": run_id})
+            else:
+                self._send_json(404, {"error": "Run not found"})
+            return
+
         self._send_json(404, {"error": "Endpoint not found"})
 
     def _handle_sse(self):
@@ -336,6 +353,40 @@ class UnifiedHandler(BaseHTTPRequestHandler):
             pass
 
 
+RUN_TTL_SEC = 15 * 60          # delete anything older than 15 minutes
+CLEANUP_SWEEP_SEC = 60         # check every 60 seconds
+
+def _cleanup_loop():
+    """Background janitor: removes run artifacts and uploads older than RUN_TTL_SEC."""
+    while True:
+        time.sleep(CLEANUP_SWEEP_SEC)
+        try:
+            now = time.time()
+            active_run = GLOBAL_SESSION.run_id
+            active_source = getattr(GLOBAL_SESSION, "source_desc", "") or ""
+            # Clean old run directories (never the currently active run)
+            if RUNS_DIR.exists():
+                for d in list(RUNS_DIR.iterdir()):
+                    if not d.is_dir() or not d.name.startswith("run_"):
+                        continue
+                    if d.name == active_run:
+                        continue
+                    if now - d.stat().st_mtime > RUN_TTL_SEC:
+                        shutil.rmtree(d, ignore_errors=True)
+                        print(f"[Cleanup] Auto-deleted old run: {d.name}")
+            # Clean old uploaded videos (never the file used by the active session)
+            if UPLOAD_DIR.exists():
+                for f in list(UPLOAD_DIR.iterdir()):
+                    if not f.is_file():
+                        continue
+                    if str(f) in active_source:
+                        continue
+                    if now - f.stat().st_mtime > RUN_TTL_SEC:
+                        f.unlink(missing_ok=True)
+                        print(f"[Cleanup] Auto-deleted old upload: {f.name}")
+        except Exception as e:
+            print(f"[Cleanup] Error: {e}")
+
 def start_server(port: int = 8000, host: str = "0.0.0.0"):
     """Starts the multi-threaded HTTP server on the given port."""
     server = ThreadingHTTPServer((host, port), UnifiedHandler)
@@ -343,4 +394,5 @@ def start_server(port: int = 8000, host: str = "0.0.0.0"):
     print(f"  CrowdShield Unified Web Platform")
     print(f"  Live Dashboard: http://localhost:{port}")
     print(f"=======================================================\n")
+    threading.Thread(target=_cleanup_loop, daemon=True).start()
     return server

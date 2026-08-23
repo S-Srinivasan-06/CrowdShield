@@ -443,7 +443,8 @@
   <div id="history_modal" class="fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4 hidden">
     <div class="neo-box bg-black w-full max-w-2xl max-h-[80vh] flex flex-col p-5">
       <div class="flex items-center justify-between pb-3 border-b-2 border-white">
-        <h2 class="text-base font-black uppercase tracking-wider text-white">Run History & Artifacts</h2>
+        <h2 class="text-base font-black uppercase tracking-wider text-white">Run History & Artifacts
+          <span class="ml-2 text-[10px] text-neutral-400 font-bold">· auto-cleanup: 15 min</span></h2>
         <button id="btn_close_history" class="text-white hover:text-neutral-300 text-xl font-bold px-2">&times;</button>
       </div>
       <div id="history_list" class="flex-1 overflow-y-auto mt-4 flex flex-col gap-3">
@@ -893,8 +894,10 @@
           hl.innerHTML = '<p class="text-xs text-neutral-500 text-center py-4 uppercase">No completed runs recorded yet.</p>';
           return;
         }
-        hl.innerHTML = runs.map(r => `
-          <div class="bg-neutral-950 p-3 border-2 border-neutral-700 flex items-center justify-between text-xs">
+        hl.innerHTML = `
+          <p class="text-[10px] text-neutral-500 mb-2 italic">Note: Oldest runs are automatically deleted when history exceeds 50 records.</p>
+          ${runs.map(r => `
+          <div class="bg-neutral-950 p-3 border-2 border-neutral-700 flex items-center justify-between text-xs mb-2">
             <div>
               <div class="font-black text-white uppercase">${r.run_id} <span class="text-[10px] text-neutral-400 font-normal">(${r.source})</span></div>
               <div class="text-[11px] text-neutral-400 mt-1 uppercase">Duration: ${r.elapsed_sec}s | Peak: ${r.peak_crowd} heads | Max Risk: ${(r.max_risk * 100).toFixed(0)}%</div>
@@ -904,10 +907,20 @@
               <a href="${api('/api/runs/' + r.run_id + '/download/plot')}" class="text-white hover:underline border-b border-white">Plot</a>
               <a href="${api('/api/runs/' + r.run_id + '/download/video')}" class="text-white hover:underline border-b border-white">Video</a>
               <a href="${api('/api/runs/' + r.run_id + '/download/summary')}" class="text-neutral-400 hover:underline border-b border-neutral-400">JSON</a>
+              <button onclick="deleteRun('${r.run_id}')" title="Delete this run"
+                class="text-red-400 hover:text-red-200 border-b border-red-400">🗑 DEL</button>
             </div>
           </div>
-        `).join('');
+        `).join('')}`;
       });
+    }
+
+    async function deleteRun(runId) {
+      if (!confirm('Delete ' + runId + '? This cannot be undone.')) return;
+      try {
+        await fetch(api('/api/runs/' + runId + '/delete'), { method: 'POST' });
+      } catch (e) { console.error('Delete failed:', e); }
+      loadHistory();
     }
 
     // SSE Metrics Listener
