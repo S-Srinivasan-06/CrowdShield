@@ -1,295 +1,294 @@
-# CrowdShield - Real-Time Crowd Dynamics & Early Stampede Warning Platform
+# CrowdShield - Real-Time Crowd Dynamics and Early Stampede Warning
 
-Production-grade, CPU-optimized computer vision platform for real-time crowd density estimation, hydrodynamic pressure mapping, kinematic motion tracking, and early stampede precursor detection.
+CPU-only computer vision platform for crowd density estimation, crowd pressure mapping,
+motion tracking and early stampede-risk alerts, from an uploaded video, a webcam, a live
+stream or a CCTV camera (RTSP).
 
-CrowdShield operates as a headless, unified web platform where video ingestion, interactive movable ROI polygon boundaries, continuous parameter calibration, live telemetry, and per-run artifact archiving are managed through a single browser interface.
+A YOLOv8 head detector, exported to ONNX and compiled to OpenVINO IR, finds heads in each
+frame. Heads inside a user-drawn region of interest are tracked, turned into a density and
+pressure field, and scored by a risk classifier whose thresholds are configurable live. Stage
+changes raise alerts in the dashboard and, optionally, on a webhook.
 
 ---
 
-## 1. System Architecture
+## 1. Architecture
 
 ```text
 +-----------------------------------------------------------------------------------------+
-|                                    BROWSER INTERFACE                                    |
-|   - Video Upload (Drag & Drop)       - Movable ROI Polygon Editor                       |
-|   - Stream Ingestion (Webcam/RTSP/YT)- Continuous Parameter Sliders                     |
-|   - Real-time Physics Telemetry      - Run History & Artifact Downloads                 |
+|  BROWSER  (web/index.html)                                                              |
+|   upload / webcam / RTSP / YouTube    ROI polygon editor    live sliders and presets    |
+|   telemetry cards    alert event list    backend selector    run history and downloads  |
 +--------------------------------------------+--------------------------------------------+
-                                             | HTTP REST + SSE + MJPEG
+                                             | HTTP REST + SSE (10 Hz) + MJPEG
                                              v
 +-----------------------------------------------------------------------------------------+
-|                                    UNIFIED BACKEND                                      |
-|                                                                                         |
-|   [ HTTP REST API & Streaming Engine ] (src/server.py)                                  |
-|     * Multipart Upload Handler with OpenCV Video Probe                                  |
-|     * Server-Sent Events (SSE) 10 Hz Telemetry Broadcaster                              |
-|     * Continuous MJPEG Video Frame Streamer                                             |
-|                                                                                         |
-|   [ Session & Lifecycle Manager ] (src/session_manager.py)                              |
-|     * Threaded Multi-Source Ingestion (File, Webcam DirectShow, RTSP, YouTube via yt-dlp)|
-|     * Movable ROI Polygon In-Point Testing (cv2.pointPolygonTest)                       |
-|     * Per-Run Isolated Artifact Storage (data/runs/run_YYYYMMDD_HHMMSS/)                |
-|                                                                                         |
-|   [ Async Inference & Physics Engine ] (src/features.py)                                |
-|     * YOLOv8 Head Detector (OpenVINO FP16 CPU Accelerated)                              |
-|     * Fast Kinematic Lookahead Centroid Tracker with Multi-Frame Coasting               |
-|     * Scale-Adaptive Gaussian Kernel Density Estimation (KDE)                           |
-|     * Helbing Hydrodynamic Crowd Pressure Mapping (P = rho * Var(v))                    |
-|     * Local Momentum Vector Field (Mx, My) & Flow Coherence Index                       |
-|     * Dual-Gated Moving-Average Stampede Risk Classifier                                |
-|     * Automated 3-Panel Matplotlib Dynamics Plotter (src/plot_results.py)               |
+|  src/server.py        REST API, SSE telemetry, MJPEG stream, static files (web/ only)   |
+|  src/session_manager.py                                                                 |
+|     ingest: file, webcam, browser camera, RTSP/HTTP (TCP, timeouts, reconnect), YouTube |
+|     ROI filter (cv2.pointPolygonTest) before tracking, per-run artifacts                |
+|  src/backend.py       Detector factory: OpenVINO (default) or ONNX Runtime              |
+|  src/features.py      tracker, KDE density, Helbing pressure, momentum, risk classifier |
+|  src/alerts.py        optional webhook delivery on a background queue                   |
+|  src/contracts.py     shared detector interface and session status values               |
 +-----------------------------------------------------------------------------------------+
 ```
 
----
+## 2. Model pipeline
 
-## 2. Core Mathematical and Physical Models
+```text
+models/head_yolov8.onnx  ──openvino.convert_model (FP16)──>  models/head_yolov8_openvino_model/
+        │                                                              │
+        └── ONNX Runtime backend                                       └── OpenVINO backend (default)
+```
 
-### Perspective Scale Field S(y)
-Decouples perspective distortion from head bounding boxes using median vertical head heights smoothed across horizontal grid rows via Exponential Moving Average (EMA):
+- `models/head_yolov8.onnx` is the committed source of truth.
+  `python scripts/export_model.py` rebuilds the OpenVINO IR from it
+  (`--fp32` for full precision, `--from-pt PATH` to start from a PyTorch checkpoint).
+- A parity test runs both backends on the same frame and checks that they find the same
+  heads (IoU ≥ 0.9, confidence within 0.05).
+- Model provenance and limits are in [models/MODEL_CARD.md](models/MODEL_CARD.md). The
+  original `.pt` checkpoint is no longer downloadable, so the committed artifacts are the
+  canonical weights.
+- The OpenVINO directory name must end in `_openvino_model`; ultralytics detects the format
+  from it.
+
+### Backends and benchmark
+
+Pick the backend in the dashboard, through `POST /api/backend`, or with
+`CROWDSHIELD_BACKEND=openvino|onnxruntime`. Detector latency on an AMD Ryzen 7 8840HS
+(CPU only), from `python scripts/benchmark.py`:
+
+| Backend | Input size | Mean latency | FPS |
+|---|---|---|---|
+| OpenVINO | 640 | 21.5 ms | 46.5 |
+| ONNX Runtime | 640 | 34.6 ms | 28.9 |
+| OpenVINO | 1280 | 84.5 ms | 11.8 |
+| ONNX Runtime | 1280 | 123.2 ms | 8.1 |
+
+OpenVINO is about 1.5x faster on this CPU. ONNX Runtime is there for portability (any
+platform with an ONNX Runtime build). These are single-run numbers on one laptop measuring
+detector latency only; method and caveats are in [docs/BENCHMARK.md](docs/BENCHMARK.md).
+
+## 3. Core models
+
+### Perspective scale field S(y)
+Decouples perspective distortion using median head heights per horizontal grid row, smoothed
+with an exponential moving average:
 $$S_t(y) = (1 - \alpha) S_{t-1}(y) + \alpha \cdot \operatorname{median}(h_i)$$
 
-Ground-normalized density factor:
+Ground-normalised density:
 $$\text{density\_score} = \sum_{i} \left(\frac{S(y_i)}{S(y_{\text{bottom}})}\right)^2$$
 
-### Fast Kinematic Centroid Tracker with Multi-Frame Coasting
-Employs constant-velocity kinematic projection to estimate expected head positions:
+### Centroid tracker with coasting
+Constant-velocity projection of each track:
 $$\hat{\mathbf{c}}_{t} = \mathbf{c}_{t-\Delta t} + \mathbf{v}_{t-\Delta t} \cdot \Delta t$$
-Detections are associated with projected positions rather than stale coordinates. Tracks survive temporary occlusions or low-confidence detector drops for up to 6 ticks (1.5 seconds) without losing identity. Search cones expand dynamically based on velocity:
+Detections are matched to projected positions. Tracks survive up to 6 missed ticks
+(1.5 s) and velocity is computed from the last observed position. The search radius grows
+with speed:
 $$d_{\text{max}} = \max\left(\text{scale} \cdot S(y), 0.7 \cdot \text{scale} \cdot S(y) + 0.5 \cdot \|\mathbf{v}_{\text{prev}}\| \cdot \Delta t\right)$$
 
-### Scale-Adaptive Continuous Gaussian KDE
-Computes smooth continuous crowd density without discrete grid artifacts:
+### Scale-adaptive Gaussian KDE
 $$\rho(\mathbf{x}) = \sum_i \frac{1}{2\pi \sigma_i^2} \exp\left(-\frac{\|\mathbf{x} - \mathbf{c}_i\|^2}{2\sigma_i^2}\right), \quad \sigma_i = \max\left(\frac{\gamma \cdot S(y_i)}{\text{scale\_down}}, 1.5\right)$$
 
-### Helbing Hydrodynamic Crowd Pressure Field
-Calculates mechanical compressive force, a critical precursor to physical crushing and stampedes:
+### Helbing crowd pressure
 $$P(\mathbf{x}) = \rho(\mathbf{x}) \cdot \operatorname{Var}(\mathbf{v})(\mathbf{x})$$
 $$\operatorname{Var}(\mathbf{v}) = \frac{\sum w_i \|\mathbf{v}_i\|^2}{\sum w_i} - \left[\left(\frac{\sum w_i u_i}{\sum w_i}\right)^2 + \left(\frac{\sum w_i v_i}{\sum w_i}\right)^2\right]$$
 
-### Local Momentum and Flow Coherence
-Evaluates directional crowd alignment:
-$$\mathbf{M}(\mathbf{x}) = (M_x, M_y) = (\rho U, \rho V)$$
-$$\Phi = \frac{\sqrt{\left(\sum M_x\right)^2 + \left(\sum M_y\right)^2}}{\sum \|\mathbf{M}\| + \epsilon}$$
-- $\Phi \approx 1.0$: Laminar, unified directional motion.
-- $\Phi \to 0.0$: Turbulent, opposing, or chaotic crowd collisions.
+### Momentum and flow coherence
+$$\mathbf{M}(\mathbf{x}) = (M_x, M_y) = (\rho U, \rho V), \qquad \Phi = \frac{\sqrt{\left(\sum M_x\right)^2 + \left(\sum M_y\right)^2}}{\sum \|\mathbf{M}\| + \epsilon}$$
+$\Phi \approx 1$ means aligned motion; $\Phi \to 0$ means opposing or chaotic motion.
 
-### Dual-Gated Moving-Average Stampede Risk Classifier
-Evaluates smoothed 20-tick rolling physics indicators against critical saturation limits:
-$$s_{\text{score}} = \min\left(\frac{\text{peak\_density\_sma}}{\text{RISK\_DENS\_CRIT}}, 1.0\right)$$
-$$d_{\text{score}} = \min\left(\frac{\text{max\_pressure\_sma}}{\text{RISK\_P\_CRIT}}, 1.0\right) \cdot (1 - \text{flow\_coherence\_sma}) \cdot \min\left(1 + \frac{\text{turbulence\_index\_sma}}{\text{RISK\_TURB\_CRIT}}, 2.0\right)$$
-$$\text{raw\_risk} = 0.35 \cdot s_{\text{score}} + 0.65 \cdot d_{\text{score}}$$
-$$\text{risk\_score\_sma} = \frac{1}{1 + \exp\left(-k \cdot (\text{raw\_risk} - \text{mid})\right)}$$
+### Risk classifier
+Smoothed 20-tick indicators are scored against saturation limits:
+$$s_{\text{score}} = \min\left(\frac{\text{peak\_density\_sma}}{\text{RISK\_DENS\_CRIT}}, 1\right)$$
+$$d_{\text{score}} = \min\left(\frac{\text{max\_pressure\_sma}}{\text{RISK\_P\_CRIT}}, 1\right) \cdot (1 - \text{flow\_coherence\_sma}) \cdot \min\left(1 + \frac{\text{turbulence\_index\_sma}}{\text{RISK\_TURB\_CRIT}}, 2\right)$$
+$$\text{raw\_risk} = w \cdot s_{\text{score}} + (1 - w) \cdot d_{\text{score}}, \qquad \text{risk\_score} = \frac{1}{1 + e^{-k(\text{raw\_risk} - \text{mid})}}$$
 
-Alert stages:
-- `NORMAL`: $\text{risk\_score} < 0.30$
-- `WATCH`: $0.30 \le \text{risk\_score} < 0.55$
-- `WARNING`: $0.55 \le \text{risk\_score} < 0.80$
-- `CRITICAL`: $\text{risk\_score} \ge 0.80$
+with $w$ = `RISK_WEIGHT_DENSITY` (default 0.35). Below `RISK_COUNT_FLOOR` heads the stage is
+always `NORMAL`.
 
----
+## 4. Configurable alerts
 
-## 3. Repository Structure
+| Parameter | Default | Meaning |
+|---|---|---|
+| `ALERT_WATCH` / `ALERT_WARNING` / `ALERT_CRITICAL` | 0.30 / 0.55 / 0.80 | risk score cut-offs; must stay strictly increasing |
+| `RISK_WEIGHT_DENSITY` | 0.35 | weight of density vs. dynamics in the raw risk |
+| `RISK_P_CRIT`, `RISK_DENS_CRIT`, `RISK_TURB_CRIT` | see schema | saturation limits |
+| `RISK_SIGMOID_K`, `RISK_SIGMOID_MID` | see schema | steepness and midpoint of the score curve |
+| `ALERT_MIN_DWELL_SEC` | 0 (off) | an escalation is reported only after the raw stage has held this long |
+| `ALERT_COOLDOWN_SEC` | 0 (off) | minimum time before de-escalating |
 
-```text
-crowd_prototype/v0.3/
-|-- main.py                   # Root headless server launcher
-|-- setup_model.py            # Automated OpenVINO model downloader & exporter
-|-- requirements.txt          # Python runtime dependencies
-|-- .gitignore                # Git exclusions for models, logs, and artifacts
-|-- README.md                 # Technical documentation
-|-- codebase.md               # Full codebase reference and synchronization log
-|-- src/
-|   |-- __init__.py
-|   |-- config.py             # Default paths and core parameters
-|   |-- config_schema.py      # Parameter schema, bounds validation, and presets
-|   |-- session_manager.py    # Session lifecycle, ROI filtering, per-run manager
-|   |-- server.py             # HTTP REST API, SSE telemetry, MJPEG streaming
-|   |-- features.py           # Physics engine (KDE, Helbing pressure, tracker, classifier)
-|   |-- plot_results.py       # 3-panel matplotlib graph generator
-|   |-- collect.py            # Legacy standalone pipeline
-|   |-- ui_controls.py        # Legacy OpenCV UI controls
-|   `-- web_server.py         # Legacy thin bridge
-|-- web/
-|   `-- index.html            # Neobrutalist dashboard, ROI canvas, telemetry cards
-|-- models/
-|   |-- .gitkeep
-|   `-- head_yolov8_openvino_model/   # Generated by setup_model.py
-`-- data/
-    |-- uploads/              # Uploaded video storage
-    |-- videos/               # Sample input videos
-    `-- runs/                 # Per-run artifact folders (run_YYYYMMDD_HHMMSS/)
-```
+- Every parameter has bounds and a type in `src/config_schema.py`, can be changed while a
+  session runs (dashboard sliders or `POST /api/config`), and invalid values are rejected
+  with the reason. The response always carries the effective values.
+- Presets include detection profiles (High-Recall CCTV, Dense Crowd / Chokepoint,
+  Webcam / Close-Range, High-Precision) and alert profiles (Sensitive, Conservative).
+- Each stage change is added to the dashboard's Alert Events list with time, stage and score,
+  and the banner flashes.
+- **Webhook:** set `CROWDSHIELD_ALERT_WEBHOOK=https://...` and each stage change is POSTed as
+  JSON `{run_id, stage, score, ts, count}`. Delivery runs on a background queue with a 5 s
+  timeout, so it never slows inference, and each event records whether delivery succeeded.
+  The URL can only be set through the environment.
 
----
+## 5. Video sources
 
-## 4. Installation and Setup
+| Source | How |
+|---|---|
+| Uploaded file | drag and drop (mp4, avi, mov, mkv, webm; size cap `CROWDSHIELD_MAX_UPLOAD_MB`, default 200, 50 in Docker) |
+| CCTV / IP camera | `rtsp://...` or `http(s)://...` stream URL |
+| YouTube Live | stream URL, resolved with yt-dlp |
+| Webcam on the server | camera index such as `0` |
+| Browser camera | the "Device camera" tab streams frames from the viewer's browser, which also works on the hosted demo |
 
-### Prerequisites
-- Python 3.9, 3.10, or 3.11
-- Operating System: Linux, macOS, or Windows
-- Hardware: Standard x86_64 CPU (OpenVINO optimized)
+Live sources start as `CONNECTING` and switch to `RUNNING` on the first frame. RTSP uses TCP
+with 5 s open and read timeouts, so a dead camera fails with an error message within seconds
+instead of hanging. If a live stream drops, the session goes to `RECONNECTING` and retries
+with backoff (1, 2, 4, 8, then 15 s); after 5 failed recoveries it stops with `ERROR`. The
+dashboard shows the status, the error text and the reconnect count. This path is tested
+end to end against a real RTSP server (mediamtx in Docker), including a publisher restart.
 
-### Step 1: Clone and Create Virtual Environment
+## 6. Running locally
+
+Requirements: Python 3.12 or 3.13 (the versions tested; the Docker image uses 3.12), an
+x86_64 CPU. No GPU is needed.
+
 ```bash
 git clone https://github.com/S-Srinivasan-06/CrowdShield.git
 cd CrowdShield
-
-python -m venv venv
-# Linux / macOS:
-source venv/bin/activate
-# Windows:
-venv\Scripts\activate
+python -m venv .venv
+. .venv/bin/activate                      # Windows: .venv\Scripts\activate
+pip install -r requirements-dev.txt
+python main.py                            # http://localhost:8000
 ```
 
-### Step 2: Install Dependencies
+The models are committed, so no download is needed. `setup_model.py` runs on startup and
+only verifies them (or rebuilds the OpenVINO IR from the ONNX if it is missing).
+
+### Docker
+
 ```bash
-pip install -r requirements.txt
+docker build -t crowdshield .
+docker run -p 8000:8000 crowdshield
 ```
 
-### Step 3: Download and Export Head Detection Model
-```bash
-python setup_model.py
-```
-This downloads `head_yolov8.pt` from HuggingFace and exports an optimized FP16 OpenVINO model into `models/head_yolov8_openvino_model/`.
+The image installs CPU-only PyTorch (about 3 GB instead of 13 GB with the default CUDA
+wheels), uses 640 px inference, disables ultralytics' runtime auto-install so nothing is
+downloaded after start, and has a health check on `/api/health`. It runs with
+`--network none`. `railway.json` builds the same Dockerfile and uses the same health check.
 
----
+The image is set up as a public demo: sessions stop after 5 minutes, uploads are capped at
+50 MB, live streams are not recorded to disk, and stream URLs pointing at internal addresses
+are refused. Override the `CROWDSHIELD_*` variables to change this.
 
-## 5. Running the Application
+### Environment variables
 
-Start the headless server:
-```bash
-python main.py
-```
+| Variable | Default | Meaning |
+|---|---|---|
+| `PORT` | 8000 | HTTP port |
+| `CROWDSHIELD_BACKEND` | `openvino` | `openvino` or `onnxruntime` |
+| `CROWDSHIELD_IMGSZ` | 1280 (640 in Docker) | inference input size |
+| `CROWDSHIELD_MAX_UPLOAD_MB` | 200 | upload size cap |
+| `CROWDSHIELD_ALERT_WEBHOOK` | unset | alert webhook URL |
+| `CROWDSHIELD_TOKEN` | unset | when set, `/api/*`, `/stream` and `/video` need `Authorization: Bearer <token>` or `?token=` (`/api/health` stays public) |
+| `CROWDSHIELD_CORS_ORIGINS` | unset | extra allowed origins; same-origin only by default |
+| `CROWDSHIELD_MAX_RUNTIME_SEC` | unset (300 in Docker) | caps session length, including the slider maximum |
+| `CROWDSHIELD_RECORD_LIVE` | `1` (`0` in Docker) | whether live sources are recorded to `output_dynamics.mp4` |
+| `CROWDSHIELD_BLOCK_PRIVATE_SOURCES` | unset (`1` in Docker) | reject stream URLs that resolve to loopback, private or link-local addresses |
+| `CROWDSHIELD_MAX_RUNS_MB` | unset | refuse new sessions once `data/runs` exceeds this size |
+| `CROWDSHIELD_MIN_FREE_MB` | 500 | refuse uploads and sessions (HTTP 507) when free disk drops below this |
 
-Access the dashboard in any modern web browser:
-```
-http://localhost:8000
-```
+## 7. Security
 
----
+- Static files are served only from `web/`. Paths are decoded first, and `..`, backslashes,
+  drive letters and NUL bytes are rejected before a resolved-path containment check. The
+  tests send 18 raw traversal paths over a socket.
+- Run ids and artifact names are validated against an allow-list. File sources must be inside
+  `data/uploads` or `data/videos`. Stream sources must be `rtsp`, `rtsps`, `http` or `https`
+  URLs, YouTube sources must be YouTube URLs, and webcam sources must be a camera index, so a
+  stream field cannot be used to read local files. With `CROWDSHIELD_BLOCK_PRIVATE_SOURCES=1`,
+  URLs that resolve to internal addresses are refused as well (checked when the session
+  starts; DNS rebinding after the check and HTTP redirects followed by FFmpeg are not
+  covered). On the hosted demo this means only publicly reachable cameras can be used.
+- Uploads are size-capped before the body is read and streamed to disk, so memory use stays
+  flat. Only video extensions are accepted, and files OpenCV cannot decode are rejected.
+- Session region-of-interest points are validated (at least 3 points, normalised
+  coordinates). Query strings are redacted from access logs, and API responses never include
+  absolute server paths or stream credentials.
+- Only one analysis session runs at a time; a second start returns 409.
+- CORS is same-origin unless configured. The optional token gates the API for a public
+  deployment.
 
-## 6. Web Dashboard Features
-
-- **Source Selection**:
-  - Video Upload: Drag and drop MP4 or WebM files with automatic video probing (resolution, FPS, duration, file size).
-  - Webcam: USB or DirectShow camera index (e.g., `0`).
-  - RTSP: Low-latency RTSP / HTTP network stream URL.
-  - YouTube Live: Direct YouTube stream URL (resolved via `yt-dlp`).
-- **Interactive Movable ROI Polygon**:
-  - Click anywhere on the video canvas to create boundary vertices.
-  - Drag vertex handles (`P1`, `P2`, `P3`, ...) to reshape the polygon in real-time.
-  - Double-click or right-click any handle to remove a vertex.
-  - Model detects and tracks individuals exclusively within the defined polygon.
-- **Real-Time Dynamics Cards**:
-  - `COUNT`: Smoothed crowd headcount.
-  - `DENSITY`: Spatial peak density.
-  - `PRESSURE`: Helbing crowd pressure (in thousands).
-  - `TURBULENCE`: Momentum variance index.
-  - `COHERENCE`: Directional uniformity $\Phi \in [0, 1]$.
-  - `RISK SCORE`: Dual-gated sigmoid stampede risk score $\in [0.00, 1.00]$.
-- **Parameter Controls & Presets**:
-  - Presets: `High-Recall CCTV`, `Dense Crowd / Chokepoint`, `Webcam / Close-Range`, `High-Precision (Strict)`.
-  - Continuous sliders and numeric inputs for `CONF` (0.001 - 1.000), `IOU`, `TRACK_MAX_DISPLACEMENT_SCALE`, `KDE_GAMMA`, `RISK_P_CRIT`, `RISK_DENS_CRIT`, and `RISK_COUNT_FLOOR`.
-- **Run History & Artifact Archiving**:
-  - Every completed session is preserved under `data/runs/run_YYYYMMDD_HHMMSS/`.
-  - Direct download links for `log.csv`, `output_dynamics.mp4`, `count_moving_average.png`, `config.json`, and `summary.json`.
-
----
-
-## 7. REST & Streaming API Reference
+## 8. API
 
 | Method | Endpoint | Description |
 |---|---|---|
-| `GET` | `/api/config/schema` | Returns parameter schema, bounds, and preset dictionaries. |
-| `GET` | `/api/state` | Returns live session status, elapsed time, frame count, and physics metrics. |
-| `POST` | `/api/config` | Updates hyperparameters dynamically on the active session. |
-| `POST` | `/api/overlays` | Toggles rendering of bounding boxes, track IDs, and velocity arrows. |
-| `POST` | `/api/upload` | Multipart form-data video file upload with metadata probe. |
-| `POST` | `/api/session/start` | Starts an analysis session with specified source and optional ROI polygon. |
-| `POST` | `/api/session/pause` | Pauses video ingestion and inference. |
-| `POST` | `/api/session/resume` | Resumes active session. |
-| `POST` | `/api/session/stop` | Stops session, flushes CSV, and generates summary and plots. |
-| `GET` | `/stream` | Server-Sent Events (SSE) telemetry stream emitting at 10 Hz. |
-| `GET` | `/video` | Multi-part JPEG (MJPEG) video stream with active visual overlays. |
-| `GET` | `/api/runs` | Returns list of all historical runs from `data/runs/`. |
-| `GET` | `/api/runs/{run_id}/download/{artifact}` | Downloads run artifact (`csv`, `video`, `plot`, `config`, `summary`). |
+| `GET` | `/api/health` | liveness, active backend, whether the model is loaded |
+| `GET` | `/api/state` | status, elapsed time, metrics, alert events, `last_error`, `reconnects`, `backend` |
+| `GET` | `/api/config/schema` | parameter schema, bounds and presets |
+| `POST` | `/api/config` | update parameters live; returns `applied`, `rejected` and the effective `config` |
+| `GET` | `/api/backends` | available, active and default backends |
+| `POST` | `/api/backend` | switch backend (not while a session is running) |
+| `POST` | `/api/overlays` | toggle boxes, track ids and velocity arrows |
+| `POST` | `/api/upload` | multipart video upload with an OpenCV probe |
+| `POST` | `/api/session/start` | start a session with a source and an optional ROI polygon |
+| `POST` | `/api/session/pause`, `/resume`, `/stop` | session control |
+| `POST` | `/api/client_frame` | JPEG frame from the browser camera |
+| `GET` | `/stream` | SSE telemetry at 10 Hz |
+| `GET` | `/video` | MJPEG stream with overlays |
+| `GET` | `/api/runs` | run history |
+| `GET` | `/api/runs/{run_id}/download/{artifact}` | `csv`, `video`, `plot`, `config`, `summary` |
 
----
+## 9. Run artifacts
 
-## 8. Log Feature Schema (`log.csv`)
+Every session is saved under `data/runs/run_YYYYMMDD_HHMMSS/` with `log.csv`,
+`output_dynamics.mp4`, `count_moving_average.png`, `config.json` and `summary.json`
+(including the backend, reconnect count and any error).
 
-Each row in `data/runs/{run_id}/log.csv` contains 44 structured time-series features logged every 0.25 seconds:
+`log.csv` has 44 columns logged every 0.25 s:
 
-| Category | Columns | Description |
-|---|---|---|
-| **Time** | `time_sec`, `sys_time` | Video relative timestamp and Unix epoch wall-clock time. |
-| **Instantaneous Physics** | `count`, `density_score`, `peak_density`, `danger_area_pct`, `crowd_entropy`, `max_pressure`, `mean_momentum`, `turbulence_index`, `flow_coherence` | Real-time continuous crowd state variables. |
-| **Rolling SMA (20-tick)** | `*_sma` for all 9 physics metrics | Moving average smoothing high-frequency noise. |
-| **Rolling STD (20-tick)** | `*_std` for all 9 physics metrics | Local standard deviation measuring temporal instability. |
-| **Rolling Z-Score** | `*_z` for all 9 physics metrics | Statistical anomaly indicator $z = (x - \mu)/\sigma$. |
-| **Risk Classifier** | `risk_score_5s`, `risk_score_sma`, `alert_stage`, `alert_name`, `p_sma5s`, `dens_sma5s` | Smoothed risk probability and categorical alert stage (`NORMAL`, `WATCH`, `WARNING`, `CRITICAL`). |
+| Category | Columns |
+|---|---|
+| Time | `time_sec`, `sys_time` |
+| Instantaneous | `count`, `density_score`, `peak_density`, `danger_area_pct`, `crowd_entropy`, `max_pressure`, `mean_momentum`, `turbulence_index`, `flow_coherence` |
+| Rolling mean (20 ticks) | `*_sma` for the 9 metrics |
+| Rolling std (20 ticks) | `*_std` for the 9 metrics |
+| Rolling z-score | `*_z` for the 9 metrics |
+| Risk | `risk_score_5s`, `risk_score_sma`, `alert_stage`, `alert_name`, `p_sma5s`, `dens_sma5s` |
 
----
+## 10. Tests
 
-## 9. Production Deployment Guidelines
-
-### Linux Systemd Service Setup
-Create `/etc/systemd/system/crowdshield.service`:
-
-```ini
-[Unit]
-Description=CrowdShield Vision Platform
-After=network.target
-
-[Service]
-Type=simple
-User=www-data
-WorkingDirectory=/opt/crowdshield
-ExecStart=/opt/crowdshield/venv/bin/python main.py
-Restart=always
-RestartSec=5
-Environment=PYTHONUNBUFFERED=1
-
-[Install]
-WantedBy=multi-user.target
-```
-
-Enable and start the service:
 ```bash
-sudo systemctl daemon-reload
-sudo systemctl enable crowdshield
-sudo systemctl start crowdshield
-sudo systemctl status crowdshield
+pytest -q                 # 239 tests
+pytest -q -m "not rtsp"   # skip the Docker-based RTSP test
 ```
 
-### Nginx Reverse Proxy Configuration
-Add to `/etc/nginx/sites-available/crowdshield`:
+- Tracker, density, dynamics and risk logic, with synthetic detections.
+- Config schema: types, bounds, presets, alert-threshold ordering.
+- HTTP server security and every endpoint.
+- Both backends and ONNX/OpenVINO parity.
+- Ingest, including RTSP reconnect against a real mediamtx server.
+- Alert webhook delivery, failures and back-pressure.
+- An end-to-end run from upload to artifacts, with a stub detector to check that the ROI
+  includes and excludes the right heads, plus one run with the real model.
 
-```nginx
-server {
-    listen 80;
-    server_name crowdshield.local;
+## 11. Repository layout
 
-    client_max_body_size 500M;
-
-    location / {
-        proxy_pass http://127.0.0.1:8000;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header Connection "";
-        proxy_buffering off;
-        proxy_cache off;
-        chunked_transfer_encoding off;
-    }
-}
+```text
+main.py                  server entry point
+setup_model.py           verifies the models, or derives the OpenVINO IR from the ONNX
+scripts/                 export_model.py, benchmark.py, rtsp_selftest.py
+src/                     server, session manager, backends, features, alerts, config
+web/index.html           dashboard
+models/                  head_yolov8.onnx, head_yolov8_openvino_model/, MODEL_CARD.md
+docs/BENCHMARK.md        benchmark method and results
+tests/                   pytest suite
+legacy/                  earlier OpenCV-window pipeline, kept for reference and not used by main.py
 ```
 
-Enable and reload Nginx:
-```bash
-sudo ln -s /etc/nginx/sites-available/crowdshield /etc/nginx/sites-enabled/
-sudo nginx -t
-sudo systemctl reload nginx
-```
+## 12. Limitations
+
+- The head detector's original training data is not documented (see the model card), and
+  no accuracy figures are claimed for it.
+- Risk thresholds are heuristics to tune per scene, not validated against real crush events.
+- One analysis session at a time per server.
+- The dashboard loads Tailwind from a CDN, so it needs internet access to be styled.
