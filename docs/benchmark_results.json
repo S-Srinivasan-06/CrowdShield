@@ -1,0 +1,58 @@
+{
+  "machine": {
+    "date": "2026-11-19",
+    "cpu": "AMD Ryzen 7 8840HS w/ Radeon 780M Graphics",
+    "logical_cores": 16,
+    "physical_cores": 8,
+    "os": "Windows-11-10.0.26300-SP0",
+    "python": "3.13.15",
+    "openvino": "2026.4.1-22982-e213a147257-releases/2026/4",
+    "onnxruntime": "1.32.0",
+    "ultralytics": "8.4.215",
+    "opencv": "5.1.0",
+    "device": "cpu (no CUDA)"
+  },
+  "input": "synthetic crowd frame 1280x720, 80 people, 10 distinct frames cycled",
+  "results": [
+    {
+      "frames": 60,
+      "mean_ms": 21.51163332843377,
+      "median_ms": 20.924549986375496,
+      "p95_ms": 25.439799996092916,
+      "fps": 46.486474770756445,
+      "mean_detections": 1.3,
+      "backend": "openvino",
+      "imgsz": 640
+    },
+    {
+      "frames": 60,
+      "mean_ms": 84.5363716672485,
+      "median_ms": 82.49765002983622,
+      "p95_ms": 97.76549995876849,
+      "fps": 11.8292278255825,
+      "mean_detections": 35.9,
+      "backend": "openvino",
+      "imgsz": 1280
+    },
+    {
+      "frames": 60,
+      "mean_ms": 34.573446666278564,
+      "median_ms": 33.84525002911687,
+      "p95_ms": 38.94359996775165,
+      "fps": 28.923931410499392,
+      "mean_detections": 1.3,
+      "backend": "onnxruntime",
+      "imgsz": 640
+    },
+    {
+      "frames": 60,
+      "mean_ms": 123.15537500447438,
+      "median_ms": 122.17560003045946,
+      "p95_ms": 136.2267000367865,
+      "fps": 8.119824246109184,
+      "mean_detections": 35.5,
+      "backend": "onnxruntime",
+      "imgsz": 1280
+    }
+  ]
+}
