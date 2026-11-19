@@ -142,6 +142,44 @@
       font-weight: 900;
     }
 
+    /* Alert flash and toasts (flat, two-colour) */
+    @keyframes flash-invert {
+      0%, 100% { filter: none; }
+      50% { filter: invert(1); }
+    }
+
+    .flash {
+      animation: flash-invert 0.5s steps(1) 4;
+    }
+
+    #toast_area {
+      position: fixed;
+      right: 16px;
+      bottom: 16px;
+      z-index: 60;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .toast {
+      background: #000000;
+      color: #ffffff;
+      border: 2px solid #ffffff;
+      box-shadow: 4px 4px 0px #ffffff;
+      padding: 10px 14px;
+      font-size: 12px;
+      font-weight: 800;
+      text-transform: uppercase;
+      max-width: 340px;
+    }
+
+    .toast.toast-critical {
+      background: #ffffff;
+      color: #000000;
+      border-color: #000000;
+    }
+
     /* Custom Checkbox */
     input[type=checkbox] {
       appearance: none;
@@ -176,6 +214,7 @@
       <span id="badge_status"
         class="px-3 py-1 text-xs font-black uppercase tracking-wider border-2 border-white bg-black text-white">IDLE</span>
       <span id="timer_display" class="text-xs font-bold uppercase tracking-wider text-neutral-400">ELAPSED: 00:00</span>
+      <span id="status_detail" class="text-xs font-bold tracking-wider text-neutral-300 hidden"></span>
     </div>
 
     <div class="flex items-center gap-3">
@@ -217,7 +256,7 @@
           <div id="dropzone"
             class="border-2 border-dashed border-neutral-600 hover:border-white p-4 text-center cursor-pointer bg-black transition">
             <span id="file_label" class="text-xs font-bold uppercase tracking-wider text-neutral-300">
-              Drag & Drop Video (MP4 / WebM) or <span class="text-white underline">Browse</span>
+              Drag & Drop Video (MP4 / AVI / MOV / MKV / WebM) or <span class="text-white underline">Browse</span>
             </span>
             <input type="file" id="file_input" class="hidden" accept="video/*">
           </div>
@@ -250,7 +289,12 @@
       <!-- Live Video Viewport Container -->
       <div
         class="relative bg-black border-2 border-white w-full aspect-video flex items-center justify-center overflow-hidden">
-        <img id="video_feed" class="w-full h-full object-contain" alt="Live Feed Viewport">
+        <p id="video_idle" class="absolute text-xs font-bold uppercase tracking-widest text-gray-500 pointer-events-none">
+          Choose a source and press Start Analysis</p>
+        <img id="video_feed" class="w-full h-full object-contain" alt="Live annotated video"
+          style="visibility:hidden"
+          onload="this.style.visibility='visible'; document.getElementById('video_idle').style.display='none'"
+          onerror="this.style.visibility='hidden'; document.getElementById('video_idle').style.display=''">
         <canvas id="roi_canvas" class="absolute inset-0 w-full h-full cursor-crosshair"></canvas>
 
         <!-- Live Hazard Banner (Strict 2-Color Neobrutalism) -->
@@ -329,15 +373,33 @@
         </div>
       </div>
 
+      <!-- Alert Events -->
+      <div class="neo-box p-4 flex flex-col gap-2">
+        <div
+          class="text-xs font-black uppercase tracking-wider text-white border-b-2 border-white pb-2 flex justify-between">
+          <span>Alert Events</span>
+          <span class="text-neutral-400 text-[10px]">Stage Changes</span>
+        </div>
+        <div id="event_list" class="flex flex-col gap-1.5 max-h-48 overflow-y-auto text-[11px]">
+          <p class="text-neutral-500 uppercase text-center py-2">No stage changes yet.</p>
+        </div>
+      </div>
+
+      <!-- Inference Backend -->
+      <div class="neo-box-gray p-3 flex flex-col gap-2 text-xs">
+        <div class="flex items-center justify-between gap-3">
+          <span class="font-bold uppercase tracking-wider text-neutral-300">Inference Backend:</span>
+          <select id="backend_select" class="neo-input px-3 py-1.5 text-xs uppercase font-bold text-white bg-black">
+          </select>
+        </div>
+        <p id="backend_desc" class="text-[11px] text-neutral-400"></p>
+      </div>
+
       <!-- Presets Selector -->
       <div class="neo-box-gray p-3 flex items-center justify-between gap-3 text-xs">
         <span class="font-bold uppercase tracking-wider text-neutral-300">Preset Profile:</span>
         <select id="preset_select" class="neo-input px-3 py-1.5 text-xs uppercase font-bold text-white bg-black">
           <option value="">(Custom)</option>
-          <option value="High-Recall CCTV">High-Recall CCTV</option>
-          <option value="Dense Crowd / Chokepoint">Dense Crowd / Chokepoint</option>
-          <option value="Webcam / Close-Range">Webcam / Close-Range</option>
-          <option value="High-Precision (Strict)">High-Precision (Strict)</option>
         </select>
       </div>
 
@@ -434,6 +496,18 @@
             Warning, and Critical hazard stages.</p>
         </div>
 
+        <div id="extra_risk_params" class="flex flex-col gap-3"></div>
+
+      </div>
+
+      <!-- Alert Stage Configuration -->
+      <div class="neo-box p-4 flex flex-col gap-4 text-xs">
+        <div
+          class="text-xs font-black uppercase tracking-wider text-white border-b-2 border-white pb-2 flex justify-between">
+          <span>Alert Stages</span>
+          <span class="text-neutral-400 text-[10px]">Real-Time Sync</span>
+        </div>
+        <div id="alert_params" class="flex flex-col gap-3"></div>
       </div>
 
     </section>
@@ -453,8 +527,34 @@
     </div>
   </div>
 
+  <div id="toast_area"></div>
+
   <script>
-    const api = path => path;
+    // Optional access token: open the page as /?token=... when the server sets CROWDSHIELD_TOKEN.
+    const TOKEN = new URLSearchParams(location.search).get('token') || '';
+    const api = path => TOKEN
+      ? path + (path.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(TOKEN)
+      : path;
+
+    const esc = v => String(v == null ? '' : v).replace(/[&<>"']/g,
+      c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+    function showToast(msg, critical = false, ms = 5000) {
+      const t = document.createElement('div');
+      t.className = 'toast' + (critical ? ' toast-critical' : '');
+      t.textContent = msg;
+      $('toast_area').appendChild(t);
+      setTimeout(() => t.remove(), ms);
+    }
+
+    const SCALES = { RISK_P_CRIT: 1000 };   // UI shows thousands for the pressure ceiling
+    let SCHEMA = {};
+    const ACTIVE = ['CONNECTING', 'RUNNING', 'PAUSED', 'RECONNECTING'];
+    const STAGES = ['NORMAL', 'WATCH', 'WARNING', 'CRITICAL'];
+    const BACKEND_DESC = {
+      openvino: 'OpenVINO: fastest on Intel CPUs (default).',
+      onnxruntime: 'ONNX Runtime: portable across CPUs and platforms; slower on Intel CPUs.'
+    };
 
     let activeSource = { type: 'file', val: '' };
     let roiPoints = [];
@@ -476,20 +576,113 @@
       });
     }
 
-    linkInputs('CONF');
-    linkInputs('IOU');
-    linkInputs('TRACK_MAX_DISPLACEMENT_SCALE');
-    linkInputs('KDE_GAMMA');
-    linkInputs('RISK_P_CRIT', 1000);
-    linkInputs('RISK_DENS_CRIT');
-    linkInputs('RISK_COUNT_FLOOR');
+    ['CONF', 'IOU', 'TRACK_MAX_DISPLACEMENT_SCALE', 'KDE_GAMMA', 'RISK_P_CRIT', 'RISK_DENS_CRIT', 'RISK_COUNT_FLOOR']
+      .forEach(k => linkInputs(k, SCALES[k] || 1));
 
-    function pushParam(key, value) {
-      fetch(api('/api/config'), {
+    // Show a value in whichever control exists for this parameter.
+    function setControl(key, val) {
+      const scale = SCALES[key] || 1;
+      const rng = $('rng_' + key), num = $('num_' + key), chk = $('chk_cfg_' + key);
+      if (chk) chk.checked = !!val;
+      if (rng) rng.value = val / scale;
+      if (num) num.value = val / scale;
+    }
+
+    function syncControls(config) {
+      Object.keys(config || {}).forEach(k => setControl(k, config[k]));
+    }
+
+    // POST params; if the server rejected any, tell the user and show the effective value instead.
+    function postParams(params) {
+      return fetch(api('/api/config'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ params: { [key]: value } })
+        body: JSON.stringify({ params })
+      }).then(r => r.json()).then(res => {
+        const rej = res.rejected || {};
+        const keys = Object.keys(rej);
+        if (keys.length) {
+          showToast('Not applied: ' + keys.map(k => k + ' - ' + rej[k]).join('; '), false, 8000);
+        }
+        if (res.config) syncControls(res.config);
+        return res;
+      }).catch(() => showToast('Could not reach the server'));
+    }
+
+    function pushParam(key, value) {
+      return postParams({ [key]: value });
+    }
+
+    // Build the controls that are generated from the schema (bounds and defaults come from /api/config/schema).
+    const EXTRA_RISK = [
+      ['RISK_TURB_CRIT', 'Turbulence Ceiling (TURB_CRIT)', 'Momentum turbulence saturation. Higher values make turbulence amplify the risk less.', 500],
+      ['RISK_SIGMOID_K', 'Sigmoid Steepness (K)', 'How sharply the score rises around the midpoint.', 0.5],
+      ['RISK_SIGMOID_MID', 'Sigmoid Midpoint', 'Raw-risk value that maps to a score of 0.50.', 0.05],
+      ['RISK_WEIGHT_DENSITY', 'Density Weight', 'Share of the raw risk that comes from density; pressure gets the remainder.', 0.05],
+    ];
+    const ALERT_CTRLS = [
+      ['ALERT_WATCH', 'Watch Threshold', 'Risk score at which WATCH starts. Must stay below Warning.', 0.01],
+      ['ALERT_WARNING', 'Warning Threshold', 'Risk score at which WARNING starts. Between Watch and Critical.', 0.01],
+      ['ALERT_CRITICAL', 'Critical Threshold', 'Risk score at which CRITICAL starts. Must stay above Warning.', 0.01],
+      ['ALERT_MIN_DWELL_SEC', 'Escalation Dwell (s)', 'A higher stage must hold this long before it is reported. 0 = off.', 0.5],
+      ['ALERT_COOLDOWN_SEC', 'De-escalation Cooldown (s)', 'A lower stage must hold this long before the alert steps down. 0 = off.', 1],
+    ];
+
+    function buildControl(parent, key, label, desc, step) {
+      const spec = SCHEMA[key];
+      if (!spec) return;
+      const div = document.createElement('div');
+      div.className = 'flex flex-col gap-1 border-t border-neutral-800 pt-3';
+      div.innerHTML = `
+        <div class="flex items-center justify-between">
+          <span class="font-bold uppercase tracking-wider text-white">${label}</span>
+          <input type="number" id="num_${key}" min="${spec.min}" max="${spec.max}" step="${step}" value="${spec.default}"
+            class="w-16 neo-input text-right px-1.5 py-0.5 font-mono text-xs">
+        </div>
+        <input type="range" id="rng_${key}" min="${spec.min}" max="${spec.max}" step="${step}" value="${spec.default}" class="w-full">
+        <p class="text-[11px] text-neutral-400">${desc}</p>`;
+      parent.appendChild(div);
+      linkInputs(key);
+    }
+
+    function buildAdaptiveToggle(parent) {
+      const spec = SCHEMA['ENABLE_ADAPTIVE_CONF'];
+      if (!spec) return;
+      const div = document.createElement('div');
+      div.className = 'flex flex-col gap-1 border-t border-neutral-800 pt-3';
+      div.innerHTML = `
+        <label class="flex items-center justify-between cursor-pointer">
+          <span class="font-bold uppercase tracking-wider text-white">Adaptive Confidence</span>
+          <input type="checkbox" id="chk_cfg_ENABLE_ADAPTIVE_CONF" ${spec.default ? 'checked' : ''}>
+        </label>
+        <p class="text-[11px] text-neutral-400">Raise the confidence floor for large close-up heads to drop background
+          false positives. Turn off to use only the Confidence Floor.</p>`;
+      parent.appendChild(div);
+      $('chk_cfg_ENABLE_ADAPTIVE_CONF').onchange = e => pushParam('ENABLE_ADAPTIVE_CONF', e.target.checked);
+    }
+
+    // Replace hardcoded slider bounds/defaults with the schema's.
+    function applySchemaBounds(key) {
+      const spec = SCHEMA[key];
+      const rng = $('rng_' + key), num = $('num_' + key);
+      if (!spec || spec.min === undefined || !rng || !num) return;
+      const scale = SCALES[key] || 1;
+      [rng, num].forEach(el => {
+        el.min = spec.min / scale;
+        el.max = spec.max / scale;
+        el.value = spec.default / scale;
       });
+    }
+
+    function initControls(schemaObj) {
+      SCHEMA = schemaObj || {};
+      ['CONF', 'IOU', 'TRACK_MAX_DISPLACEMENT_SCALE', 'KDE_GAMMA', 'RISK_P_CRIT', 'RISK_DENS_CRIT', 'RISK_COUNT_FLOOR']
+        .forEach(applySchemaBounds);
+      EXTRA_RISK.forEach(c => buildControl($('extra_risk_params'), ...c));
+      buildAdaptiveToggle($('extra_risk_params'));
+      ALERT_CTRLS.forEach(c => buildControl($('alert_params'), ...c));
+      // Current effective values from the server
+      fetch(api('/api/state')).then(r => r.json()).then(st => syncControls(st.config)).catch(() => { });
     }
 
     // Source Tabs (Neobrutalist Styling)
@@ -538,13 +731,19 @@
       fd.append('file', file);
       $('file_label').textContent = 'Uploading ' + file.name + '...';
       fetch(api('/api/upload'), { method: 'POST', body: fd })
-        .then(r => r.json())
-        .then(data => {
-          activeSource.val = data.filepath;
+        .then(r => r.json().then(data => ({ ok: r.ok, data })))
+        .then(({ ok, data }) => {
+          if (!ok) {
+            $('file_label').textContent = 'Upload failed';
+            showToast(data.error || 'Upload failed');
+            return;
+          }
+          activeSource.val = data.filename;
           $('file_label').textContent = data.filename;
           $('file_probe').textContent = `${data.resolution} | ${data.fps} FPS | ${data.duration_sec}s | ${data.size_mb} MB`;
           $('file_probe').classList.remove('hidden');
-        });
+        })
+        .catch(() => { $('file_label').textContent = 'Upload failed'; showToast('Upload failed'); });
     }
 
     // ── Interactive Movable ROI Polygon Editor ──
@@ -734,7 +933,11 @@
     // Session Controls (Start / Pause / Stop)
     $('btn_start').onclick = async () => {
       let srcType = activeSource.type;
-      let srcVal = activeSource.type === 'file' ? (activeSource.val || 'data/videos/easy.mp4') : $('src_val').value;
+      let srcVal = activeSource.type === 'file' ? activeSource.val : $('src_val').value;
+      if (srcType === 'file' && !srcVal) {
+        showToast('Upload a video file first');
+        return;
+      }
 
       if (srcType === 'devicecam') {
         srcType = 'client_stream';
@@ -757,13 +960,13 @@
         })
       }).then(r => r.json()).then(res => {
         if (!res.error) {
-          $('video_feed').src = api('/video?') + Date.now();
+          $('video_feed').src = api('/video?' + Date.now());
           setRunningState(true);
         } else {
-          alert(res.error);
+          showToast(res.detail || res.error, false, 8000);
           stopClientCamera();
         }
-      });
+      }).catch(() => showToast('Could not reach the server'));
     };
 
     $('btn_pause').onclick = () => {
@@ -781,6 +984,7 @@
 
     function setRunningState(running) {
       isRunning = running;
+      $('btn_start').disabled = running;
       $('btn_start').classList.toggle('hidden', running);
       $('btn_pause').classList.toggle('hidden', !running);
       $('btn_stop').classList.toggle('hidden', !running);
@@ -858,26 +1062,52 @@
       }, 'image/jpeg', 0.75);
     }
 
-    // Presets
+    // Presets and schema-driven controls
     fetch(api('/api/config/schema')).then(r => r.json()).then(data => {
       schemaPresets = data.presets || {};
-    });
+      Object.keys(schemaPresets).forEach(name => {
+        const o = document.createElement('option');
+        o.value = name;
+        o.textContent = name;
+        $('preset_select').appendChild(o);
+      });
+      initControls(data.schema);
+    }).catch(() => showToast('Could not load the parameter schema'));
 
     $('preset_select').onchange = e => {
       const p = schemaPresets[e.target.value];
       if (!p) return;
-      Object.keys(p).forEach(k => {
-        const rng = $('rng_' + k), num = $('num_' + k);
-        let val = p[k];
-        if (k === 'RISK_P_CRIT') val = val / 1000;
-        if (rng) rng.value = val;
-        if (num) num.value = val;
-      });
-      fetch(api('/api/config'), {
+      Object.keys(p).forEach(k => setControl(k, p[k]));
+      postParams(p);
+    };
+
+    // Inference backend selector
+    function loadBackends() {
+      fetch(api('/api/backends')).then(r => r.json()).then(b => {
+        const sel = $('backend_select');
+        sel.innerHTML = '';
+        (b.available || []).forEach(name => {
+          const o = document.createElement('option');
+          o.value = name;
+          o.textContent = name;
+          sel.appendChild(o);
+        });
+        sel.value = b.active;
+        sel.disabled = !!b.locked;
+        $('backend_desc').textContent = BACKEND_DESC[b.active] || '';
+      }).catch(() => { });
+    }
+    loadBackends();
+
+    $('backend_select').onchange = e => {
+      fetch(api('/api/backend'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ params: p })
-      });
+        body: JSON.stringify({ backend: e.target.value })
+      }).then(r => r.json()).then(res => {
+        if (res.error) showToast(res.error, false, 8000);
+        loadBackends();
+      }).catch(() => showToast('Could not reach the server'));
     };
 
     // History Modal
@@ -899,16 +1129,16 @@
           ${runs.map(r => `
           <div class="bg-neutral-950 p-3 border-2 border-neutral-700 flex items-center justify-between text-xs mb-2">
             <div>
-              <div class="font-black text-white uppercase">${r.run_id} <span class="text-[10px] text-neutral-400 font-normal">(${r.source})</span></div>
-              <div class="text-[11px] text-neutral-400 mt-1 uppercase">Duration: ${r.elapsed_sec}s | Peak: ${r.peak_crowd} heads | Max Risk: ${(r.max_risk * 100).toFixed(0)}%</div>
+              <div class="font-black text-white uppercase">${esc(r.run_id)} <span class="text-[10px] text-neutral-400 font-normal">(${esc(r.source)})</span></div>
+              <div class="text-[11px] text-neutral-400 mt-1 uppercase">Duration: ${esc(r.elapsed_sec)}s | Peak: ${esc(r.peak_crowd)} heads | Max Risk: ${(r.max_risk * 100).toFixed(0)}%${r.backend ? ' | Backend: ' + esc(r.backend) : ''}</div>
             </div>
             <div class="flex gap-3 font-black text-[11px] uppercase">
               <a href="${api('/api/runs/' + r.run_id + '/download/csv')}" class="text-white hover:underline border-b border-white">CSV</a>
               <a href="${api('/api/runs/' + r.run_id + '/download/plot')}" class="text-white hover:underline border-b border-white">Plot</a>
               <a href="${api('/api/runs/' + r.run_id + '/download/video')}" class="text-white hover:underline border-b border-white">Video</a>
               <a href="${api('/api/runs/' + r.run_id + '/download/summary')}" class="text-neutral-400 hover:underline border-b border-neutral-400">JSON</a>
-              <button onclick="deleteRun('${r.run_id}')" title="Delete this run"
-                class="text-red-400 hover:text-red-200 border-b border-red-400">🗑 DEL</button>
+              <button onclick="deleteRun('${esc(r.run_id)}')" title="Delete this run"
+                class="text-white hover:text-neutral-300 border-b border-white">Delete</button>
             </div>
           </div>
         `).join('')}`;
@@ -928,17 +1158,6 @@
     sse.onmessage = e => {
       const data = JSON.parse(e.data);
       const m = data.metrics || {};
-      const status = data.status || 'IDLE';
-
-      $('badge_status').textContent = status;
-      $('badge_status').className = `px-3 py-1 text-xs font-black uppercase tracking-wider border-2 border-white ${status === 'RUNNING' ? 'bg-white text-black' :
-          status === 'PAUSED' ? 'bg-neutral-800 text-white' :
-            'bg-black text-white'
-        }`;
-
-      if (status === 'COMPLETED' && isRunning) {
-        setRunningState(false);
-      }
 
       // Elapsed Timer
       const elap = data.elapsed || 0;
@@ -961,6 +1180,102 @@
       banner.className = `absolute top-3 left-3 px-4 py-1.5 text-xs font-black uppercase tracking-wider st-${stage}`;
       banner.textContent = `${stage} · ${(risk * 100).toFixed(0)}% (SMA)`;
     };
+
+    // ── State poller: status, ingest errors, backend lock, alert events ──
+    let seenEvents = null;
+    let tokenWarned = false;
+
+    function fmtT(sec) {
+      const t = Math.max(0, Math.floor(sec || 0));
+      return String(Math.floor(t / 60)).padStart(2, '0') + ':' + String(t % 60).padStart(2, '0');
+    }
+
+    function webhookText(w) {
+      if (!w) return '';
+      if (w.ok) return ' | webhook delivered' + (w.status ? ' (' + esc(w.status) + ')' : '');
+      return ' | webhook failed' + (w.error ? ' (' + esc(w.error) + ')' : (w.status ? ' (' + esc(w.status) + ')' : ''));
+    }
+
+    function renderEvents(events) {
+      const el = $('event_list');
+      if (!events.length) {
+        el.innerHTML = '<p class="text-neutral-500 uppercase text-center py-2">No stage changes yet.</p>';
+        return;
+      }
+      el.innerHTML = events.slice().reverse().map(ev => {
+        const stage = STAGES.includes(ev.stage) ? ev.stage : 'NORMAL';
+        return `<div class="flex flex-wrap items-center gap-2 bg-black border border-neutral-700 px-2 py-1">
+          <span class="st-${stage} px-2 py-0.5 text-[10px] font-black uppercase">${stage}</span>
+          <span class="font-mono text-neutral-300">${fmtT(ev.time)}</span>
+          <span class="font-mono text-white">score ${((ev.score || 0) * 100).toFixed(0)}%</span>
+          <span class="font-mono text-neutral-400">heads ${esc(ev.count)}</span>
+          <span class="text-neutral-400">${webhookText(ev.webhook)}</span>
+        </div>`;
+      }).join('');
+    }
+
+    function handleEvents(events) {
+      renderEvents(events);
+      const key = ev => ev.ts + '|' + ev.stage;
+      if (seenEvents === null) {          // first poll: do not toast history
+        seenEvents = new Set(events.map(key));
+        return;
+      }
+      events.forEach(ev => {
+        if (seenEvents.has(key(ev))) return;
+        seenEvents.add(key(ev));
+        const stage = STAGES.includes(ev.stage) ? ev.stage : 'NORMAL';
+        showToast(`Alert stage: ${stage} (score ${((ev.score || 0) * 100).toFixed(0)}%)`, stage === 'CRITICAL', 6000);
+        const banner = $('risk_banner');
+        banner.classList.remove('flash');
+        void banner.offsetWidth;          // restart the animation
+        banner.classList.add('flash');
+      });
+    }
+
+    function updateStatus(st) {
+      const status = st.status || 'IDLE';
+      const badge = $('badge_status');
+      const cls = {
+        RUNNING: 'bg-white text-black',
+        PAUSED: 'bg-neutral-800 text-white',
+        CONNECTING: 'bg-neutral-800 text-white',
+        RECONNECTING: 'bg-neutral-800 text-white',
+        ERROR: 'bg-neutral-600 text-white underline'
+      }[status] || 'bg-black text-white';
+      badge.textContent = status;
+      badge.className = `px-3 py-1 text-xs font-black uppercase tracking-wider border-2 border-white ${cls}`;
+
+      const detail = [];
+      if (st.last_error && (status === 'ERROR' || status === 'RECONNECTING' || status === 'CONNECTING')) detail.push(st.last_error);
+      if (st.reconnects) detail.push('reconnects: ' + st.reconnects);
+      if (st.backend) detail.push('backend: ' + st.backend);
+      $('status_detail').textContent = detail.join(' | ');
+      $('status_detail').classList.toggle('hidden', detail.length === 0);
+
+      const active = ACTIVE.includes(status);
+      if (active !== isRunning) {
+        setRunningState(active);
+        if (!active) stopClientCamera();
+      }
+      if (active) $('btn_pause').textContent = status === 'PAUSED' ? 'Resume' : 'Pause';
+
+      $('backend_select').disabled = active;
+      if (st.backend && $('backend_select').value !== st.backend && !active) $('backend_select').value = st.backend;
+      handleEvents(st.events || []);
+    }
+
+    function pollState() {
+      fetch(api('/api/state')).then(r => {
+        if (r.status === 401) {
+          if (!tokenWarned) { tokenWarned = true; showToast('Access token required: open this page as /?token=...', false, 10000); }
+          throw new Error('unauthorized');
+        }
+        return r.json();
+      }).then(updateStatus).catch(() => { });
+    }
+    setInterval(pollState, 1000);
+    pollState();
   </script>
 </body>
 
