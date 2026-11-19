@@ -1,4 +1,5 @@
 """Centralised pipeline configuration."""
+import os
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -14,7 +15,14 @@ HEAD_MODEL = str(ROOT_DIR / "models" / "head_yolov8_openvino_model")
 CONF = 0.02
 
 IOU = 0.60                         # Prevents aggressive NMS suppression
-IMGSZ = 1280                       # Full resolution inference
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+
+
+IMGSZ = _env_int("CROWDSHIELD_IMGSZ", 1280)  # default 1280; env override for small hosts (e.g. 640)
 MAX_DET = 1500
 
 # ── Timing & Logging ───────────────────────────────────
@@ -23,7 +31,17 @@ LOG_INTERVAL = 0.25                # 4 Hz sampling
 
 LOG_CSV = str(ROOT_DIR / "data" / "outputs" / "log.csv")
 CSV_FLUSH_SEC = 2.0
-MAX_RUNTIME_SEC = 300.0            # Automatically stop after 5 minutes on live streams (None for infinite)
+def _env_pos_float(name: str):
+    try:
+        v = float(os.environ.get(name, ""))
+    except ValueError:
+        return None
+    return v if v > 0 else None
+
+
+# CROWDSHIELD_MAX_RUNTIME_SEC clamps both the default and (in config_schema) the allowed maximum.
+MAX_RUNTIME_CAP = _env_pos_float("CROWDSHIELD_MAX_RUNTIME_SEC")
+MAX_RUNTIME_SEC = min(86400.0, MAX_RUNTIME_CAP or 86400.0)          # Session auto-stop in seconds; matches the web schema default (24 h)
 
 # ── Audit Video ────────────────────────────────────────
 OUTPUT_VIDEO = str(ROOT_DIR / "data" / "outputs" / "output_dynamics.mp4")
@@ -31,12 +49,13 @@ VIDEO_CODEC_PREFERRED = "mp4v"     # Native, universal OpenCV mp4 codec
 VIDEO_CODEC_FALLBACK = "mp4v"
 
 # ── Live Stream Output Behaviour ───────────────────────
-SAVE_LIVE_VIDEO = False
+SAVE_LIVE_VIDEO = True
 LIVE_VIDEO_FALLBACK_FPS = 25.0
 
 # ── Perspective & Scales ───────────────────────────────
 GRID_ROWS = 4
 MIN_HEAD_HEIGHT = 2.0              # Lower floor for tiny/distant heads
+ENABLE_ADAPTIVE_CONF = True        # scale-adaptive confidence floor (src/features.py)
 ROLLING_WINDOW = 20
 
 ROLLING_KEYS = [
@@ -68,6 +87,14 @@ RISK_DENS_CRIT   = 18.0
 RISK_TURB_CRIT   = 25000.0
 RISK_SIGMOID_K   = 6.0
 RISK_SIGMOID_MID = 0.45
+RISK_WEIGHT_DENSITY = 0.35         # weight of the density term; pressure term gets 1 - this
+
+# ── Alert stages (cut-offs on the 0..1 risk score; must satisfy WATCH < WARNING < CRITICAL) ──
+ALERT_WATCH      = 0.30
+ALERT_WARNING    = 0.55
+ALERT_CRITICAL   = 0.80
+ALERT_MIN_DWELL_SEC = 0.0          # 0 = off; an escalation is reported only after it has held this long
+ALERT_COOLDOWN_SEC  = 0.0          # 0 = off; a de-escalation is reported only after it has held this long
 
 # ── Runtime ────────────────────────────────────────────
 HEADLESS = False

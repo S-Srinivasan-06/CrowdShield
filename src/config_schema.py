@@ -1,5 +1,23 @@
 """CrowdShield Parameter Schema, Dynamic Validation, and Presets."""
-from typing import Any, Dict
+import math
+from typing import Any, Dict, Optional, Tuple
+
+try:
+    import src.config as C
+except ImportError:
+    import config as C
+
+# Inference size default honours CROWDSHIELD_IMGSZ (see src/config.py) when it is an allowed value.
+_IMGSZ_ALLOWED = [640, 768, 960, 1280, 1536, 1920]
+_IMGSZ_DEFAULT = C.IMGSZ if C.IMGSZ in _IMGSZ_ALLOWED else 1280
+
+# Hosted deployments cap session length with CROWDSHIELD_MAX_RUNTIME_SEC (default and maximum).
+_RT_CAP = getattr(C, "MAX_RUNTIME_CAP", None)
+_RT_MAX = min(864000.0, _RT_CAP) if _RT_CAP else 864000.0
+_RT_MIN = min(30.0, _RT_MAX)
+
+# Stage cut-offs must satisfy ALERT_WATCH < ALERT_WARNING < ALERT_CRITICAL.
+ALERT_KEYS = ("ALERT_WATCH", "ALERT_WARNING", "ALERT_CRITICAL")
 
 PARAM_SCHEMA = {
     # ── Detection ──
@@ -21,8 +39,8 @@ PARAM_SCHEMA = {
     },
     "IMGSZ": {
         "type": "int",
-        "allowed": [640, 768, 960, 1280, 1536, 1920],
-        "default": 1280,
+        "allowed": _IMGSZ_ALLOWED,
+        "default": _IMGSZ_DEFAULT,
         "group": "Detection",
         "desc": "YOLO inference resolution",
     },
@@ -55,7 +73,7 @@ PARAM_SCHEMA = {
         "max": 10.0,
         "default": 4.0,
         "group": "Tracking",
-        "desc": "Centroid search radius multiplier relative to head scale",
+        "desc": "Centroid search radius multiplier relative to head scale (applies live)",
     },
     # ── Density & Physics ──
     "KDE_GAMMA": {
@@ -71,7 +89,7 @@ PARAM_SCHEMA = {
         "allowed": [1, 2, 4, 8],
         "default": 4,
         "group": "Density & Physics",
-        "desc": "Downscaling factor for continuous grid splatting",
+        "desc": "Downscaling factor for continuous grid splatting (applies on next session)",
     },
     "DANGER_THRESH": {
         "type": "float",
@@ -130,12 +148,61 @@ PARAM_SCHEMA = {
         "group": "Risk Model",
         "desc": "Logistic curve midpoint",
     },
+    "RISK_WEIGHT_DENSITY": {
+        "type": "float",
+        "min": 0.0,
+        "max": 1.0,
+        "default": 0.35,
+        "group": "Risk Model",
+        "desc": "Weight of the density term in the raw risk (pressure term gets 1 - this)",
+    },
+    # ── Alert Stages ──
+    "ALERT_WATCH": {
+        "type": "float",
+        "min": 0.01,
+        "max": 0.99,
+        "default": 0.30,
+        "group": "Alerts",
+        "desc": "Risk score at which the WATCH stage starts (must be below WARNING)",
+    },
+    "ALERT_WARNING": {
+        "type": "float",
+        "min": 0.01,
+        "max": 0.99,
+        "default": 0.55,
+        "group": "Alerts",
+        "desc": "Risk score at which the WARNING stage starts (between WATCH and CRITICAL)",
+    },
+    "ALERT_CRITICAL": {
+        "type": "float",
+        "min": 0.01,
+        "max": 0.99,
+        "default": 0.80,
+        "group": "Alerts",
+        "desc": "Risk score at which the CRITICAL stage starts (must be above WARNING)",
+    },
+    "ALERT_MIN_DWELL_SEC": {
+        "type": "float",
+        "min": 0.0,
+        "max": 60.0,
+        "default": 0.0,
+        "group": "Alerts",
+        "desc": "Seconds a higher stage must hold before it is reported (0 = off)",
+    },
+    "ALERT_COOLDOWN_SEC": {
+        "type": "float",
+        "min": 0.0,
+        "max": 300.0,
+        "default": 0.0,
+        "group": "Alerts",
+        "desc": "Seconds a lower stage must hold before de-escalation is reported (0 = off)",
+    },
     # ── Runtime & Recording ──
     "MAX_RUNTIME_SEC": {
         "type": "float",
-        "min": 30.0,
-        "max": 864000.0,
-        "default": 86400.0,  # Unlimited / 24h default
+        "min": _RT_MIN,
+        "max": _RT_MAX,
+        "default": C.MAX_RUNTIME_SEC,
         "group": "Runtime",
         "desc": "Session auto-termination timeout in seconds",
     },
@@ -184,35 +251,106 @@ PRESETS = {
         "TRACK_MAX_DISPLACEMENT_SCALE": 3.5,
         "KDE_GAMMA": 0.8,
     },
+    # Alert-stage profiles: only the alert keys, so they can be applied on top of any detection preset.
+    "Alerts: Sensitive": {
+        "ALERT_WATCH": 0.20,
+        "ALERT_WARNING": 0.40,
+        "ALERT_CRITICAL": 0.65,
+        "ALERT_MIN_DWELL_SEC": 0.0,
+        "ALERT_COOLDOWN_SEC": 0.0,
+    },
+    "Alerts: Conservative": {
+        "ALERT_WATCH": 0.40,
+        "ALERT_WARNING": 0.65,
+        "ALERT_CRITICAL": 0.90,
+        "ALERT_MIN_DWELL_SEC": 2.0,
+        "ALERT_COOLDOWN_SEC": 5.0,
+    },
 }
 
 
-def validate_and_sanitize(updates: Dict[str, Any]) -> Dict[str, Any]:
-    """Validate incoming parameter updates against the schema."""
-    cleaned = {}
+def _coerce(spec: Dict[str, Any], val: Any) -> Any:
+    """Return the validated value or raise ValueError with a short reason."""
+    t = spec["type"]
+    if t == "bool":
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)) and val in (0, 1):
+            return bool(val)
+        if isinstance(val, str) and val.strip().lower() in ("true", "false", "1", "0"):
+            return val.strip().lower() in ("true", "1")
+        raise ValueError("expected a boolean")
+    if isinstance(val, bool):
+        raise ValueError(f"expected a {t}, got a boolean")
+    if t == "float":
+        try:
+            v = float(val)
+        except (TypeError, ValueError):
+            raise ValueError("expected a number")
+        if not math.isfinite(v):
+            raise ValueError("must be finite")
+    elif t == "int":
+        try:
+            f = float(val)
+        except (TypeError, ValueError):
+            raise ValueError("expected an integer")
+        if not math.isfinite(f) or f != int(f):
+            raise ValueError("expected an integer")
+        v = int(f)
+        if "allowed" in spec and v not in spec["allowed"]:
+            raise ValueError(f"must be one of {spec['allowed']}")
+    else:
+        raise ValueError("unsupported type")
+    if "min" in spec and v < spec["min"]:
+        raise ValueError(f"must be >= {spec['min']}")
+    if "max" in spec and v > spec["max"]:
+        raise ValueError(f"must be <= {spec['max']}")
+    return v
+
+
+def validate_with_report(
+    updates: Dict[str, Any], current: Optional[Dict[str, Any]] = None
+) -> Tuple[Dict[str, Any], Dict[str, str]]:
+    """Validate parameter updates. Returns (accepted, rejected) where rejected maps key -> reason.
+
+    `current` supplies the effective values used for the cross-parameter rule
+    ALERT_WATCH < ALERT_WARNING < ALERT_CRITICAL; it defaults to the live src.config values.
+    If the merged alert thresholds are not strictly increasing, every ALERT_WATCH/WARNING/CRITICAL
+    key in this batch is rejected (all-or-nothing) and the current thresholds stay in force.
+    """
+    cleaned: Dict[str, Any] = {}
+    rejected: Dict[str, str] = {}
     for k, val in updates.items():
         if k not in PARAM_SCHEMA:
+            rejected[k] = "unknown parameter"
             continue
-        spec = PARAM_SCHEMA[k]
         try:
-            if spec["type"] == "float":
-                v = float(val)
-                if "min" in spec and v < spec["min"]:
-                    continue
-                if "max" in spec and v > spec["max"]:
-                    continue
-                cleaned[k] = v
-            elif spec["type"] == "int":
-                v = int(val)
-                if "allowed" in spec and v not in spec["allowed"]:
-                    continue
-                if "min" in spec and v < spec["min"]:
-                    continue
-                if "max" in spec and v > spec["max"]:
-                    continue
-                cleaned[k] = v
-            elif spec["type"] == "bool":
-                cleaned[k] = bool(val)
-        except (ValueError, TypeError):
-            continue
-    return cleaned
+            cleaned[k] = _coerce(PARAM_SCHEMA[k], val)
+        except ValueError as e:
+            rejected[k] = str(e)
+
+    batch_alert = [k for k in ALERT_KEYS if k in cleaned]
+    if batch_alert:
+        merged = {}
+        for k in ALERT_KEYS:
+            if k in cleaned:
+                merged[k] = cleaned[k]
+            elif current is not None and k in current:
+                merged[k] = current[k]
+            else:
+                merged[k] = getattr(C, k, PARAM_SCHEMA[k]["default"])
+        w, wn, c = (merged[k] for k in ALERT_KEYS)
+        if not (w < wn < c):
+            reason = (
+                f"thresholds must satisfy ALERT_WATCH < ALERT_WARNING < ALERT_CRITICAL "
+                f"(got {w}, {wn}, {c})"
+            )
+            for k in batch_alert:
+                rejected[k] = reason
+                del cleaned[k]
+    return cleaned, rejected
+
+
+def validate_and_sanitize(updates: Dict[str, Any], current: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Validate incoming parameter updates against the schema; returns only the accepted ones."""
+    return validate_with_report(updates, current)[0]

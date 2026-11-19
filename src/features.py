@@ -75,6 +75,7 @@ class Track:
     def __init__(self, track_id, center, color, current_time):
         self.track_id = track_id
         self.center = center.astype(np.float32)
+        self.obs_center = self.center.copy()  # last position actually observed (center coasts on misses)
         self.velocity = np.zeros(2, dtype=np.float32)
         self.color = color
         self.last_time = current_time
@@ -189,12 +190,14 @@ class FastCentroidTracker:
                 tid = active_track_ids[trk_idx]
                 trk = self.tracks[tid]
                 
-                # Displacement from actual prior location
-                inst_v = (centers[cur_idx] - trk.center) / (dt * (trk.misses + 1))
+                # Displacement from the last observed location over the elapsed ticks
+                # (trk.center has been coasted forward on misses, so it cannot be used here)
+                inst_v = (centers[cur_idx] - trk.obs_center) / (dt * (trk.misses + 1))
                 
                 # Velocity smoothing
                 trk.velocity = 0.8 * inst_v + 0.2 * trk.velocity
                 trk.center = centers[cur_idx].astype(np.float32)
+                trk.obs_center = trk.center.copy()
                 trk.misses = 0
                 trk.hits += 1
                 trk.last_time = current_time
@@ -341,6 +344,30 @@ class CrowdDynamicsEngine:
 # ═══════════════════════════════════════════════════════
 # 6. DUAL-GATED 5s ALERT EVALUATOR
 # ═══════════════════════════════════════════════════════
+ALERT_NAMES = ("NORMAL", "WATCH", "WARNING", "CRITICAL")
+
+
+def alert_thresholds():
+    """Current (watch, warning, critical) score cut-offs, read live from config."""
+    return (
+        float(getattr(C, "ALERT_WATCH", 0.30)),
+        float(getattr(C, "ALERT_WARNING", 0.55)),
+        float(getattr(C, "ALERT_CRITICAL", 0.80)),
+    )
+
+
+def score_to_stage(score: float) -> int:
+    """Map a 0..1 risk score to a stage 0..3 using the configured cut-offs (>= is inclusive)."""
+    watch, warning, critical = alert_thresholds()
+    if score >= critical:
+        return 3
+    if score >= warning:
+        return 2
+    if score >= watch:
+        return 1
+    return 0
+
+
 class StampedeRiskClassifier:
     """5-second smoothed, physics-gated stampede hazard classifier.
 
@@ -353,9 +380,17 @@ class StampedeRiskClassifier:
       d_score = (pressure / RISK_P_CRIT)
                 × (1 - flow_coherence)                    (chaotic momentum)
                 × (1 + turbulence / RISK_TURB_CRIT)       (amplifier)
+      raw     = w * s_score + (1 - w) * d_score,  w = RISK_WEIGHT_DENSITY
 
-    Final score passed through a logistic (sigmoid) centred at 0.45
-    so that the transition from WATCH→WARNING is steep and hysteresis-free.
+    The raw score goes through a logistic (sigmoid) centred at RISK_SIGMOID_MID
+    and is mapped to a stage by ALERT_WATCH / ALERT_WARNING / ALERT_CRITICAL.
+
+    Optional debouncing (both default 0 = off, i.e. the stage follows the score):
+      ALERT_MIN_DWELL_SEC  an escalation is reported only after the higher stage
+                           has held for this long (reports the lowest stage held)
+      ALERT_COOLDOWN_SEC   a de-escalation is reported only after the lower stage
+                           has held for this long (reports the highest stage seen)
+    Time comes from metrics["time_sec"] (video clock), then metrics["sys_time"].
     """
 
     def __init__(self):
@@ -365,6 +400,57 @@ class StampedeRiskClassifier:
         self.hist_dens  = deque(maxlen=steps)
         self.hist_turb  = deque(maxlen=steps)
         self.hist_coh   = deque(maxlen=steps)
+        self.reported_stage = 0
+        self._esc_since = None
+        self._esc_min = 0
+        self._de_since = None
+        self._de_max = 0
+
+    def _debounce(self, raw_stage: int, now: float) -> int:
+        dwell = float(getattr(C, "ALERT_MIN_DWELL_SEC", 0.0) or 0.0)
+        cooldown = float(getattr(C, "ALERT_COOLDOWN_SEC", 0.0) or 0.0)
+        cur = self.reported_stage
+
+        if raw_stage > cur:
+            self._de_since = None
+            if dwell <= 0:
+                self.reported_stage = raw_stage
+                self._esc_since = None
+                return self.reported_stage
+            if self._esc_since is None:
+                self._esc_since, self._esc_min = now, raw_stage
+            else:
+                self._esc_min = min(self._esc_min, raw_stage)
+            if now - self._esc_since >= dwell:
+                self.reported_stage = self._esc_min
+                self._esc_since = None
+        elif raw_stage < cur:
+            self._esc_since = None
+            if cooldown <= 0:
+                self.reported_stage = raw_stage
+                self._de_since = None
+                return self.reported_stage
+            if self._de_since is None:
+                self._de_since, self._de_max = now, raw_stage
+            else:
+                self._de_max = max(self._de_max, raw_stage)
+            if now - self._de_since >= cooldown:
+                self.reported_stage = self._de_max
+                self._de_since = None
+        else:
+            self._esc_since = None
+            self._de_since = None
+        return self.reported_stage
+
+    def _result(self, score: float, raw_stage: int, base: dict, now: float) -> dict:
+        stage = self._debounce(raw_stage, now)
+        return {
+            "risk_score_5s":  round(score, 4),
+            "risk_score_sma": round(score, 4),
+            "alert_stage":    stage,
+            "alert_name":     ALERT_NAMES[stage],
+            **base,
+        }
 
     def evaluate(self, metrics: dict) -> dict:
         # Use rolling SMA features directly (falling back to instantaneous if startup)
@@ -373,28 +459,17 @@ class StampedeRiskClassifier:
         dens_sma  = float(metrics.get("peak_density_sma", metrics.get("peak_density", 0.0)))
         turb_sma  = float(metrics.get("turbulence_index_sma", metrics.get("turbulence_index", 0.0)))
         coh_sma   = float(metrics.get("flow_coherence_sma", metrics.get("flow_coherence", 0.0)))
+        now = float(metrics.get("time_sec", metrics.get("sys_time", time.time())))
 
         base = {"p_sma5s": round(p_sma, 1), "dens_sma5s": round(dens_sma, 2)}
 
         # ── Gate 1: minimum crowd size (evaluated on moving average count) ──
         if count_sma < C.RISK_COUNT_FLOOR:
-            return {
-                "risk_score_5s": 0.0,
-                "risk_score_sma": 0.0,
-                "alert_stage": 0,
-                "alert_name": "NORMAL",
-                **base,
-            }
+            return self._result(0.0, 0, base, now)
 
         # ── Gate 2: negligible physics signal ───────────────────────────
         if p_sma < C.RISK_P_CRIT * 0.2 and dens_sma < 3.0:
-            return {
-                "risk_score_5s": 0.0,
-                "risk_score_sma": 0.0,
-                "alert_stage": 0,
-                "alert_name": "NORMAL",
-                **base,
-            }
+            return self._result(0.0, 0, base, now)
 
         # ── Dimensionless risk scoring calculated on moving averages ────
         s_score = min(dens_sma / C.RISK_DENS_CRIT, 1.0)
@@ -403,24 +478,14 @@ class StampedeRiskClassifier:
             * (1.0 - coh_sma)
             * min(1.0 + turb_sma / C.RISK_TURB_CRIT, 2.0)
         )
-        raw_risk = 0.35 * s_score + 0.65 * d_score
+        w = float(getattr(C, "RISK_WEIGHT_DENSITY", 0.35))
+        raw_risk = w * s_score + (1.0 - w) * d_score
 
         # Logistic sigmoid centered at RISK_SIGMOID_MID
         mid = getattr(C, "RISK_SIGMOID_MID", 0.45)
         risk_score_sma = float(1.0 / (1.0 + math.exp(-C.RISK_SIGMOID_K * (raw_risk - mid))))
 
-        if   risk_score_sma >= 0.80: stage, name = 3, "CRITICAL"
-        elif risk_score_sma >= 0.55: stage, name = 2, "WARNING"
-        elif risk_score_sma >= 0.30: stage, name = 1, "WATCH"
-        else:                        stage, name = 0, "NORMAL"
-
-        return {
-            "risk_score_5s":  round(risk_score_sma, 4),
-            "risk_score_sma": round(risk_score_sma, 4),
-            "alert_stage":    stage,
-            "alert_name":     name,
-            **base,
-        }
+        return self._result(risk_score_sma, score_to_stage(risk_score_sma), base, now)
 
 
 
@@ -453,8 +518,11 @@ def extract_features(boxes, confs, frame_h, frame_w, rolling, grid_est, tracker,
     # Tiny distant heads (h <= 10px in livestreams/CCTV) use high-recall threshold (CONF ~ 0.02)
     # Large close-up heads (h >= 100px in webcam/room views) require high confidence (0.22 - 0.50)
     # This automatically eliminates phantom furniture/background detections on webcams.
-    h_norm = np.clip((heights - 10.0) / 90.0, 0.0, 1.0)
-    adaptive_min_conf = np.maximum(C.CONF, 0.02 + 0.20 * h_norm)
+    if getattr(C, "ENABLE_ADAPTIVE_CONF", True):
+        h_norm = np.clip((heights - 10.0) / 90.0, 0.0, 1.0)
+        adaptive_min_conf = np.maximum(C.CONF, 0.02 + 0.20 * h_norm)
+    else:
+        adaptive_min_conf = np.full(len(heights), C.CONF, dtype=np.float32)
 
     valid = (
         (heights >= C.MIN_HEAD_HEIGHT) &
