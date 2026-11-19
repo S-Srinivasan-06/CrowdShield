@@ -1,0 +1,25 @@
+.git
+.venv
+venv
+.agent-work
+.pytest_cache
+**/__pycache__
+**/*.pyc
+.vscode
+.idea
+
+# runtime data
+data/runs/*
+data/uploads/*
+data/outputs/*
+data/videos/*
+!data/**/.gitkeep
+
+# not needed in the image
+tests
+scratch
+legacy
+docs
+codebase.md
+get-pip.py
+models/*.pt

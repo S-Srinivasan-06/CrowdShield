@@ -1,9 +1,12 @@
-ultralytics>=8.0.0
-opencv-python>=4.8.0
-numpy>=1.23.0
-openvino>=2023.0.0
-onnxruntime>=1.15.0
-huggingface_hub>=0.19.0
-yt-dlp>=2023.10.0
-matplotlib>=3.7.0
-openvino-dev>=2023.0.0
+# Pinned to the versions the test suite and Docker image were verified with.
+# torch/torchvision are installed separately in the Dockerfile from the CPU-only index.
+ultralytics==8.4.215
+opencv-python==5.1.0.95
+numpy==2.5.5
+openvino==2026.4.1
+onnx==1.23.2
+onnxruntime==1.32.0
+huggingface_hub==2.4.0
+matplotlib==3.11.2
+# yt-dlp tracks YouTube changes, so it is kept as a floor rather than a pin.
+yt-dlp>=2026.10.26
