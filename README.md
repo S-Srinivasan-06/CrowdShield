@@ -258,7 +258,7 @@ Every session is saved under `data/runs/run_YYYYMMDD_HHMMSS/` with `log.csv`,
 ## 10. Tests
 
 ```bash
-pytest -q                 # 239 tests
+pytest -q                 # 330 tests
 pytest -q -m "not rtsp"   # skip the Docker-based RTSP test
 ```
 
