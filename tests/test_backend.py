@@ -27,6 +27,10 @@ from src.session_manager import SessionManager  # noqa: E402
 from synth_frames import make_crowd_frame, write_crowd_clip  # noqa: E402
 
 PREDICT = dict(conf=0.25, iou=0.6, imgsz=1280, max_det=300)
+# Largest allowed confidence gap between the FP16 OpenVINO IR and the FP32 ONNX model for the same box
+# (unitless, scores are 0 to 1). 0.05 held on a Ryzen 7 8840HS; on an AVX-512 Linux server with
+# OpenVINO 2026.4.1 one of 10 boxes differs by 0.054 (the others by 0.015 or less, IoU >= 0.99).
+CONF_TOL = 0.06
 
 
 @pytest.fixture(autouse=True)
@@ -101,7 +105,7 @@ def test_ir_matches_onnx_parity(detectors, frame):
     """The IR derived from the ONNX must reproduce the ONNX Runtime detections.
 
     Tolerance: every confident (>=0.30) OpenVINO box has an ORT box with IoU >= 0.90 and
-    |conf delta| <= 0.05, and the confident counts differ by at most 2 (FP16 weights and different
+    |conf delta| <= CONF_TOL, and the confident counts differ by at most 2 (FP16 weights and different
     kernels move scores slightly, so boxes near the threshold may flip).
     """
     ov = detectors[BACKEND_OPENVINO].predict(frame, **PREDICT)
@@ -113,7 +117,7 @@ def test_ir_matches_onnx_parity(detectors, frame):
     for i in ov_idx:
         best_j = max(range(len(ort)), key=lambda j: _iou(ov.boxes[i], ort.boxes[j]))
         assert _iou(ov.boxes[i], ort.boxes[best_j]) >= 0.90
-        assert abs(float(ov.confs[i]) - float(ort.confs[best_j])) <= 0.05
+        assert abs(float(ov.confs[i]) - float(ort.confs[best_j])) <= CONF_TOL
 
 
 def test_ir_metadata_loadable_by_ultralytics():

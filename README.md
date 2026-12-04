@@ -45,7 +45,7 @@ models/head_yolov8.onnx  ──openvino.convert_model (FP16)──>  models/head
   `python scripts/export_model.py` rebuilds the OpenVINO IR from it
   (`--fp32` for full precision, `--from-pt PATH` to start from a PyTorch checkpoint).
 - A parity test runs both backends on the same frame and checks that they find the same
-  heads (IoU ≥ 0.9, confidence within 0.05).
+  heads (IoU ≥ 0.9, confidence within 0.06).
 - Model provenance and limits are in [models/MODEL_CARD.md](models/MODEL_CARD.md). The
   original `.pt` checkpoint is no longer downloadable, so the committed artifacts are the
   canonical weights.
